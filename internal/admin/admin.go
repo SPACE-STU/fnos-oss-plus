@@ -67,10 +67,6 @@ func (a *Admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if strings.HasPrefix(orig, "/download/") {
-		a.serveDownload(w, r)
-		return
-	}
 	if p == "/" || p == "" {
 		// The fnOS desktop still opens the console directly at the gateway
 		// prefix; public HTTP(S) visitors get the marketing page at / and the

@@ -26,9 +26,12 @@ type Config struct {
 	DataDir        string `json:"data_dir"`
 	Region         string `json:"region"`
 	PublicEndpoint string `json:"public_endpoint"`
-	LogLevel       string `json:"log_level"`
-	MaxUploadSize  int64  `json:"max_upload_size"`
-	DevMode        bool   `json:"dev_mode"`
+	// DownloadURL is the external installer download page linked from the
+	// public landing page. Empty keeps the project Releases page.
+	DownloadURL   string `json:"download_url"`
+	LogLevel      string `json:"log_level"`
+	MaxUploadSize int64  `json:"max_upload_size"`
+	DevMode       bool   `json:"dev_mode"`
 
 	// AdminListen enables the management console on a TCP address (Docker and
 	// standalone deployments). Empty keeps the fnOS gateway-only setup.
@@ -74,6 +77,7 @@ func Default() Config {
 		AuthMode:      "auto",
 		AdminPath:     DefaultAdminPath,
 		AdminUser:     "admin",
+		DownloadURL:   DefaultDownloadURL,
 	}
 }
 
@@ -90,6 +94,10 @@ func Load(path string) (Config, error) {
 		}
 	}
 	applyEnv(&cfg)
+	cfg.DownloadURL = strings.TrimSpace(cfg.DownloadURL)
+	if cfg.DownloadURL == "" {
+		cfg.DownloadURL = DefaultDownloadURL
+	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = "./data"
 	}
@@ -115,6 +123,10 @@ func Load(path string) (Config, error) {
 
 // DefaultAdminPath keeps the management console off the public landing page.
 const DefaultAdminPath = "/console"
+
+// DefaultDownloadURL is the fallback install package destination shown on
+// the public landing page when no download_url is configured.
+const DefaultDownloadURL = "https://github.com/SPACE-STU/fnos-oss-plus/releases/latest"
 
 // NormalizeAdminPath returns a clean absolute console path such as /console.
 func NormalizeAdminPath(p string) string {
@@ -194,6 +206,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("OSS_ADMIN_PASSWORD"); v != "" {
 		cfg.AdminPassword = v
+	}
+	if v := os.Getenv("OSS_DOWNLOAD_URL"); v != "" {
+		cfg.DownloadURL = v
 	}
 	if v := os.Getenv("OSS_TRUSTED_PROXIES"); v != "" {
 		cfg.TrustedProxies = strings.Split(v, ",")

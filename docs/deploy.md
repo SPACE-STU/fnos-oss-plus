@@ -78,14 +78,9 @@ go build -o /tmp/fnososs ./cmd/ossd && ./build.sh
 - HTTPS：为站点申请证书并配置自动续期；续期后复制证书并重新加载 OpenResty。
 - 验证：管理端登录、管理 API、S3 预签名上传下载、WebDAV 与 Swift 读写均能通过反代；可通过 `https://example.com/healthz` 检查连通性。
 
-### 官网 fpk 下载
+### 官网安装包下载
 
-将公开的 fpk 文件放入数据目录的 `downloads/`（例如 Docker 的 `/data/downloads/`，飞牛数据目录下的 `data/downloads/`），官网下载按钮即可通过 `GET /download/<文件名>.fpk` 下载：
-
-- `GET /download/fnos-oss_1.0.44_x86.fpk`
-- `GET /download/fnos-oss_1.0.44_arm.fpk`
-
-下载接口仅允许单层 `.fpk` 文件名，返回 `Content-Disposition: attachment` 与 `application/octet-stream`，不提供目录列表并拒绝路径穿越。
+官网的安装包按钮指向外部永久分享页面，不再由 fnOS OSS 服务端直接提供 `/download/` 文件下载接口。下载目标由 `download_url`（环境变量 `OSS_DOWNLOAD_URL`）配置，默认指向 GitHub Releases；x86_64 / ARM64 安装包可通过 GitHub Releases 或官网按钮跳转的云盘分享页面获取。
 
 ## 三、改造后的架构
 

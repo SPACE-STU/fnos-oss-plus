@@ -23,7 +23,7 @@ fnOS OSS Plus 是一款可安装到飞牛 fnOS 的单机 S3 兼容对象存储�
 - **多协议接入**：WebDAV、FTP、SFTP、OpenStack Swift 网关，以及 S3 Select。
 - **可观测与通知**：`/healthz`、`/readyz`、`/metrics` Prometheus 指标、审计日志与 Webhook 通知。
 - **身份接入**：本地管理员登录、飞牛网关免密、OIDC（PKCE S256）单点登录、IAM 策略/角色/STS API（供兼容与高级接入使用）。
-- **官网与下载**：根路径 `/` 提供产品官网，支持展示产品能力并通过 `/download/<name>.fpk` 下载安装包。
+- **官网与下载**：根路径 `/` 提供产品官网，展示产品能力，并通过外部永久分享页面提供安装包下载入口。
 - **部署形态**：飞牛 fnOS fpk、Docker Compose、Helm Chart。
 
 > 管理端默认隐藏 IAM 用户、用户组、策略与角色管理界面，面向个人自托管场景保持界面简洁；相关后端管理 API 仍保留用于兼容和高级配置。
@@ -55,14 +55,9 @@ docker compose up -d --build
 - 首次启动会随机生成管理员密码并写入 `/data/initial-admin-password`（`0600`，修改密码后自动删除）
 - WebDAV、Swift、FTP、SFTP、分片节点端口可在 `docker-compose.yml` 中按需开启或调整
 
-### 官网 fpk 下载
+### 下载安装包
 
-将公开的 fpk 安装包放入数据目录的 `downloads/`（例如 Docker 的 `/data/downloads/`，fnOS 数据目录下的 `data/downloads/`），官网下载按钮会通过以下地址提供附件下载：
-
-- `GET /download/fnos-oss_1.0.44_x86.fpk`
-- `GET /download/fnos-oss_1.0.44_arm.fpk`
-
-下载接口仅允许单层 `.fpk` 文件名，不提供目录列表，并拒绝路径穿越。
+x86_64 与 ARM64 两个 fpk 安装包发布在本仓库的 GitHub Releases，并由官网提供下载入口。官网按钮目标由配置项 `download_url` 或环境变量 `OSS_DOWNLOAD_URL` 指定，默认指向 GitHub Releases；部署时可改为外部网盘的永久分享页面。fnOS OSS 服务自身不再提供 `/download/` 直链下载。
 
 ## 客户端配置
 

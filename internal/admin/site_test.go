@@ -1,11 +1,8 @@
 package admin
 
 import (
-	"bytes"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -29,14 +26,26 @@ func TestPublicLandingAndAdminPath(t *testing.T) {
 	if !strings.Contains(body, "fnOS OSS") || !strings.Contains(body, "轻量对象存储") {
 		t.Fatalf("landing page missing product copy: %s", body[:min(200, len(body))])
 	}
-	if !strings.Contains(body, "/download/fnos-oss_1.0.44_x86.fpk") || !strings.Contains(body, "/download/fnos-oss_1.0.44_arm.fpk") {
-		t.Fatal("landing page missing fpk download links")
+	if !strings.Contains(body, "https://github.com/SPACE-STU/fnos-oss-plus/releases/latest") {
+		t.Fatal("landing page missing default download link")
+	}
+	if strings.Contains(body, "__DOWNLOAD_URL__") {
+		t.Fatal("landing page contains unresolved download placeholder")
+	}
+	if strings.Contains(body, "/download/fnos-oss_") {
+		t.Fatal("landing page must not expose direct fpk download links")
 	}
 	if strings.Contains(body, "/console") || strings.Contains(body, "__ADMIN_URL__") || strings.Contains(body, "管理后台") || strings.Contains(body, "租户") {
 		t.Fatal("landing page must not expose the admin path or tenant marketing copy")
 	}
 	if strings.Contains(body, "<base href=") {
 		t.Fatal("landing page should not be the admin SPA index")
+	}
+
+	a.Cfg.DownloadURL = "https://example.com/share"
+	rec = adminTestGet(t, a, "/")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://example.com/share") {
+		t.Fatalf("custom download URL not rendered: %d", rec.Code)
 	}
 
 	rec = adminTestGet(t, a, "/console/")
@@ -84,41 +93,8 @@ func TestPublicLandingAndAdminPath(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown public path should 404, got %d", rec.Code)
 	}
-}
-
-func TestPublicFPKDownload(t *testing.T) {
-	a := archiveAdmin(t)
-	dir := filepath.Join(a.Store.DataDir(), "downloads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	want := []byte("sanitized-fpk-bytes")
-	if err := os.WriteFile(filepath.Join(dir, "fnos-oss_1.0.44_x86.fpk"), want, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	rec := adminTestGet(t, a, "/download/fnos-oss_1.0.44_x86.fpk")
-	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), want) {
-		t.Fatalf("download fpk = %d body=%q", rec.Code, rec.Body.String())
-	}
-	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") || !strings.Contains(cd, "fnos-oss_1.0.44_x86.fpk") {
-		t.Fatalf("unexpected Content-Disposition: %q", cd)
-	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/octet-stream" {
-		t.Fatalf("unexpected Content-Type: %q", ct)
-	}
-
-	for _, target := range []string{"/download/", "/download/evil.txt", "/download/../secret.fpk", "/download/.hidden.fpk", "/download/missing.fpk"} {
-		rec = adminTestGet(t, a, target)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("GET %s = %d, want 404", target, rec.Code)
-		}
-	}
-
-	req := httptest.NewRequest(http.MethodPost, "/download/fnos-oss_1.0.44_x86.fpk", nil)
-	rec = httptest.NewRecorder()
-	a.ServeHTTP(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST download = %d, want 405", rec.Code)
+	rec = adminTestGet(t, a, "/download/fnos-oss_1.0.44_x86.fpk")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("direct download should be disabled, got %d", rec.Code)
 	}
 }
