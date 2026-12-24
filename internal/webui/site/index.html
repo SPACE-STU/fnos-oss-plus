@@ -1,0 +1,675 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fnOS OSS · 飞牛 NAS 轻量对象存储</title>
+<meta name="description" content="fnOS OSS 是面向飞牛 NAS 与自托管场景的轻量对象存储，兼容 Amazon S3，支持版本控制、对象锁、加密、生命周期、多协议访问与纠删自愈。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f172a'/%3E%3Ccircle cx='26' cy='30' r='10' fill='none' stroke='%23ffffff' stroke-width='5'/%3E%3Crect x='29' y='30' width='12' height='12' rx='3' fill='%2393c5fd'/%3E%3C/svg%3E">
+<style>
+:root{
+  --ink:#0f172a;
+  --text:#1f2937;
+  --muted:#647084;
+  --line:#e4e9f1;
+  --soft:#f6f8fb;
+  --soft-2:#f1f5fb;
+  --accent:#1d4ed8;
+  --accent-dark:#173ea8;
+  --accent-soft:#eef4ff;
+  --white:#ffffff;
+  --dark:#0f172a;
+  --radius:14px;
+  --shadow:0 18px 50px -24px rgba(15,23,42,.25);
+  --shadow-sm:0 6px 18px -10px rgba(15,23,42,.22);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--white);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;line-height:1.7;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+a{color:inherit;text-decoration:none}
+img,svg{display:block}
+button{font:inherit}
+.wrap{width:min(1120px,calc(100% - 48px));margin:0 auto}
+.skip{position:absolute;left:-9999px;top:0;background:var(--ink);color:#fff;padding:10px 14px;border-radius:0 0 8px 0;z-index:99}
+.skip:focus{left:0}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+
+/* header */
+.site-header{position:sticky;top:0;z-index:50;background:rgba(255,255,255,.92);backdrop-filter:saturate(140%) blur(12px);border-bottom:1px solid rgba(228,233,241,.9)}
+.nav{display:flex;align-items:center;justify-content:space-between;height:68px;gap:20px}
+.brand{display:flex;align-items:center;gap:11px;font-size:16px;font-weight:700;letter-spacing:-.2px;color:var(--ink)}
+.brand-mark{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:var(--ink);box-shadow:0 3px 8px rgba(15,23,42,.18)}
+.brand-mark svg{width:20px;height:20px}
+.nav-links{display:flex;align-items:center;gap:30px;font-size:14px;color:var(--muted)}
+.nav-links a{transition:color .15s ease}
+.nav-links a:hover{color:var(--ink)}
+.nav-actions{display:flex;align-items:center;gap:12px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:40px;padding:0 17px;border-radius:9px;font-size:14px;font-weight:600;white-space:nowrap;transition:transform .15s ease,background .15s ease,border-color .15s ease,box-shadow .15s ease}
+.btn:hover{transform:translateY(-1px)}
+.btn-primary{background:var(--accent);color:#fff;box-shadow:0 8px 18px -10px rgba(29,78,216,.75)}
+.btn-primary:hover{background:var(--accent-dark)}
+.btn-ghost{border:1px solid var(--line);color:var(--ink);background:#fff}
+.btn-ghost:hover{border-color:#cbd5e1;background:#fafcff}
+.btn-dark{background:var(--ink);color:#fff}
+.btn-dark:hover{background:#1e293b}
+.btn svg{width:15px;height:15px}
+
+/* hero */
+.hero{position:relative;overflow:hidden;background:linear-gradient(180deg,#ffffff 0%,#f8fafd 100%);border-bottom:1px solid var(--line)}
+.hero::before{content:"";position:absolute;inset:0;background-image:radial-gradient(rgba(29,78,216,.10) .8px,transparent .8px);background-size:22px 22px;mask-image:linear-gradient(180deg,rgba(0,0,0,.65),transparent 82%);pointer-events:none}
+.hero-inner{position:relative;display:grid;grid-template-columns:minmax(0,1.06fr) minmax(0,.94fr);gap:64px;align-items:center;padding:88px 0 76px}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;margin:0 0 20px;padding:5px 11px;border:1px solid #dbe5f5;border-radius:999px;background:#fff;color:var(--accent);font-size:12px;font-weight:650;letter-spacing:.2px;box-shadow:0 2px 6px rgba(15,23,42,.04)}
+.eyebrow .dot{width:6px;height:6px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.14)}
+h1{margin:0 0 22px;color:var(--ink);font-size:clamp(36px,5vw,58px);font-weight:680;line-height:1.14;letter-spacing:-1.8px}
+h1 .accent{color:var(--accent)}
+.lede{margin:0 0 30px;max-width:590px;color:#556173;font-size:16.5px;line-height:1.85}
+.hero-cta{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:28px}
+.hero-cta .text-link{display:inline-flex;align-items:center;gap:5px;margin-left:6px;font-size:14px;font-weight:600;color:var(--ink)}
+.hero-cta .text-link span{color:var(--muted);font-weight:500}
+.hero-points{display:flex;flex-wrap:wrap;gap:10px 22px;margin:0;padding:0;list-style:none;color:#5c6778;font-size:13px}
+.hero-points li{display:flex;align-items:center;gap:7px}
+.hero-points svg{width:14px;height:14px;color:var(--accent);flex:none}
+
+/* hero visual */
+.visual-shell{position:relative;padding:26px;border:1px solid #dfe7f3;border-radius:24px;background:linear-gradient(145deg,#eef4fd 0%,#f8fbff 58%,#ffffff 100%);box-shadow:var(--shadow)}
+.visual-shell::before{content:"";position:absolute;inset:16px;border:1px dashed rgba(29,78,216,.13);border-radius:16px;pointer-events:none}
+.visual-card{position:relative;background:#fff;border:1px solid #e1e8f2;border-radius:16px;padding:18px;box-shadow:0 12px 30px -18px rgba(15,23,42,.25)}
+.vc-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+.vc-title{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:13px;font-weight:650}
+.vc-title .dot{width:7px;height:7px;border-radius:50%;background:#22c55e}
+.vc-badge{padding:2px 8px;border-radius:999px;background:#f1f7f3;color:#15803d;font-size:11px;font-weight:600}
+.vc-label{margin:0 0 8px;color:#8a95a7;font-size:10px;font-weight:650;letter-spacing:1.3px;text-transform:uppercase}
+.client-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.client{padding:9px 6px;border:1px solid #e7edf5;border-radius:9px;background:#fbfdff;text-align:center;color:#475569;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;font-weight:600}
+.flow{display:flex;align-items:center;gap:11px;margin:13px 0;color:#94a3b8;font-size:11px}
+.flow::before,.flow::after{content:"";height:1px;flex:1;background:#e9eef6}
+.core-band{margin:0;padding:16px 15px;border:1px solid #cfddfd;border-radius:12px;background:linear-gradient(180deg,#f4f8ff,#eef4ff)}
+.core-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.core-name{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:14px;font-weight:700;letter-spacing:-.1px}
+.core-name .mini-mark{width:21px;height:21px;border-radius:6px;display:grid;place-items:center;background:var(--ink)}
+.core-name .mini-mark svg{width:14px;height:14px}
+.core-note{color:var(--accent);font-size:11px;font-weight:600}
+.core-tags{display:flex;flex-wrap:wrap;gap:6px}
+.core-tags span{padding:3px 8px;border:1px solid #d5e2fc;border-radius:6px;background:rgba(255,255,255,.72);color:#2a4475;font-size:10.5px;font-weight:550}
+.storage-row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.storage{padding:9px 8px;border:1px solid #e7edf5;border-radius:9px;background:#fbfdff;text-align:center;color:#5b677a;font-size:10.5px;line-height:1.4}
+.storage b{display:block;color:#334155;font-size:10.5px;font-weight:650}
+.float-card{position:absolute;display:flex;align-items:center;gap:9px;padding:10px 12px;border:1px solid #e2e8f0;border-radius:11px;background:rgba(255,255,255,.96);box-shadow:var(--shadow-sm);backdrop-filter:blur(6px)}
+.float-card .fc-icon{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);flex:none}
+.float-card .fc-icon svg{width:15px;height:15px}
+.float-card b{display:block;color:var(--ink);font-size:11px;line-height:1.35}
+.float-card small{display:block;color:#8a95a7;font-size:10px;line-height:1.35}
+.float-a{right:-18px;top:-18px}
+.float-b{left:-20px;bottom:-20px}
+
+/* protocol strip */
+.protocol-strip{border-bottom:1px solid var(--line);background:#fff}
+.protocol-strip .wrap{display:flex;align-items:center;justify-content:space-between;gap:22px;padding:22px 0;flex-wrap:wrap}
+.strip-label{color:#8a95a7;font-size:12px;font-weight:650;letter-spacing:.7px}
+.strip-chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:#fff;color:#3f4b5e;font-size:12.5px;font-weight:600}
+.chip i{width:5px;height:5px;border-radius:50%;background:#94a3b8}
+.chip.primary{border-color:#cddcfb;background:#f3f7ff;color:#254a9b}
+.chip.primary i{background:var(--accent)}
+.strip-note{color:var(--muted);font-size:12.5px}
+
+/* shared sections */
+.section{padding:96px 0;border-bottom:1px solid var(--line)}
+.section.soft{background:var(--soft)}
+.section:last-of-type{border-bottom:0}
+.kicker{display:flex;align-items:center;gap:10px;margin:0 0 14px;color:var(--accent);font-size:11px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase}
+.kicker::after{content:"";width:28px;height:1px;background:#bfd0f6}
+h2{margin:0 0 14px;color:var(--ink);font-size:clamp(26px,3.2vw,38px);font-weight:670;line-height:1.25;letter-spacing:-.9px}
+.section-intro{max-width:630px;margin:0;color:#627086;font-size:15.5px;line-height:1.85}
+.section-head{margin-bottom:42px}
+.head-row{display:flex;align-items:flex-end;justify-content:space-between;gap:36px}
+.head-row .section-intro{max-width:480px}
+
+/* features */
+.feature-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.feature{position:relative;padding:26px 24px 24px;border:1px solid var(--line);border-radius:16px;background:#fff;transition:transform .18s ease,border-color .18s ease,box-shadow .18s ease}
+.feature:hover{transform:translateY(-2px);border-color:#cddbf3;box-shadow:0 16px 34px -24px rgba(15,23,42,.35)}
+.feature-icon{width:38px;height:38px;display:grid;place-items:center;margin-bottom:18px;border:1px solid #dbe6fb;border-radius:10px;background:var(--accent-soft);color:var(--accent)}
+.feature-icon svg{width:19px;height:19px}
+.feature h3{margin:0 0 8px;color:var(--ink);font-size:15.5px;font-weight:670;letter-spacing:-.15px}
+.feature p{margin:0;color:#657185;font-size:13.5px;line-height:1.75}
+.feature .index{position:absolute;top:26px;right:24px;color:#c5cfdd;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:.5px}
+
+/* architecture */
+.arch-grid{display:grid;grid-template-columns:minmax(0,.86fr) minmax(0,1.14fr);gap:64px;align-items:center}
+.arch-copy .section-intro{margin-bottom:26px}
+.arch-list{display:grid;gap:18px;margin:0;padding:0;list-style:none}
+.arch-list li{position:relative;padding-left:18px}
+.arch-list li::before{content:"";position:absolute;left:0;top:8px;width:5px;height:5px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px rgba(29,78,216,.10)}
+.arch-list b{display:block;margin-bottom:3px;color:var(--ink);font-size:14px;font-weight:650}
+.arch-list span{display:block;color:#667287;font-size:13.5px;line-height:1.72}
+.arch-diagram{position:relative;padding:26px;border:1px solid #dee7f4;border-radius:18px;background:#fff;box-shadow:var(--shadow-sm)}
+.arch-diagram::before{content:"";position:absolute;inset:0;border-radius:18px;background-image:radial-gradient(rgba(29,78,216,.11) .7px,transparent .7px);background-size:16px 16px;mask-image:linear-gradient(135deg,rgba(0,0,0,.45),transparent 60%);pointer-events:none}
+.arch-layer{position:relative;padding:15px 16px;border:1px solid #e4ebf5;border-radius:12px;background:rgba(250,252,255,.94)}
+.arch-layer.core{border-color:#c5d7fb;background:linear-gradient(180deg,#f5f8ff,#edf3ff);box-shadow:0 8px 20px -16px rgba(29,78,216,.6)}
+.layer-label{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;color:#7d899b;font-size:10px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase}
+.layer-label .tiny{color:#506fa8;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;font-weight:600;letter-spacing:0;text-transform:none}
+.layer-items{display:flex;flex-wrap:wrap;gap:7px}
+.layer-items span,.data-row span{padding:5px 10px;border:1px solid #e1e9f4;border-radius:7px;background:#fff;color:#41506a;font-size:11.5px;font-weight:550}
+.core-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}
+.core-grid span{display:flex;align-items:center;justify-content:center;min-height:32px;padding:4px 6px;border:1px solid #d2e0fb;border-radius:8px;background:rgba(255,255,255,.8);color:#274272;font-size:11px;font-weight:600;text-align:center;line-height:1.35}
+.arch-arrow{display:grid;place-items:center;height:33px;color:#9fb2d4}
+.arch-arrow svg{width:17px;height:17px}
+.data-row{display:flex;flex-wrap:wrap;gap:7px}
+.data-row span{background:#fbfdff;color:#5b677a}
+
+/* use cases */
+.case-grid{display:grid;grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr);gap:70px;align-items:start}
+.case-head{position:sticky;top:104px}
+.case-list{display:grid;gap:0}
+.case-row{display:grid;grid-template-columns:60px 1fr;gap:16px;padding:23px 0;border-top:1px solid var(--line)}
+.case-row:first-child{padding-top:0;border-top:0}
+.case-row:last-child{padding-bottom:0}
+.case-num{color:#b2bfd3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;font-weight:600;padding-top:4px}
+.case-row h3{margin:0 0 6px;color:var(--ink);font-size:17px;font-weight:660;letter-spacing:-.2px}
+.case-row p{margin:0;color:#667287;font-size:14px;line-height:1.78}
+
+/* protocols */
+.protocol-list{border-top:1px solid var(--line)}
+.protocol-row{display:grid;grid-template-columns:160px 1fr auto;gap:24px;align-items:center;padding:22px 4px;border-bottom:1px solid var(--line);transition:background .15s ease}
+.protocol-row:hover{background:#fafcff}
+.protocol-name{display:flex;align-items:center;gap:10px;color:var(--ink);font-size:15px;font-weight:670}
+.protocol-name code{padding:3px 7px;border:1px solid #dfe7f2;border-radius:6px;background:#f8fafc;color:#56657b;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;font-weight:500}
+.protocol-desc{color:#667287;font-size:13.5px;line-height:1.7}
+.protocol-tag{color:#7c899c;font-size:11.5px;white-space:nowrap}
+
+/* deploy */
+.deploy-grid{display:grid;grid-template-columns:minmax(0,1.04fr) minmax(0,.96fr);gap:44px;align-items:start}
+.deploy-copy .section-intro{margin-bottom:24px}
+.terminal{border:1px solid #243147;border-radius:14px;background:var(--dark);box-shadow:0 20px 38px -26px rgba(15,23,42,.6);overflow:hidden}
+.terminal-head{display:flex;align-items:center;justify-content:space-between;padding:11px 15px;border-bottom:1px solid #1e293b;background:#111c31;color:#95a4bd;font-size:11px}
+.terminal-dots{display:flex;gap:6px}
+.terminal-dots i{width:7px;height:7px;border-radius:50%;background:#3b4a63}
+.terminal-body{padding:18px 18px 20px;overflow:auto;color:#d6e2f5;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.95}
+.terminal-body .prompt{color:#7fa7ff}
+.terminal-body .comment{color:#6f819c}
+.deploy-points{display:grid;gap:10px;margin:22px 0 0;padding:0;list-style:none}
+.deploy-points li{display:flex;align-items:flex-start;gap:9px;color:#637085;font-size:13px;line-height:1.65}
+.deploy-points svg{width:15px;height:15px;margin-top:3px;color:var(--accent);flex:none}
+.deploy-cards{display:grid;gap:14px}
+.deploy-card{padding:22px;border:1px solid var(--line);border-radius:15px;background:#fff}
+.deploy-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.deploy-card h3{margin:0;color:var(--ink);font-size:16px;font-weight:670}
+.deploy-card .pill{padding:3px 8px;border:1px solid #dbe5f5;border-radius:999px;background:#f7faff;color:#4b66a1;font-size:10.5px;font-weight:600}
+.deploy-card p{margin:0 0 14px;color:#677389;font-size:13.5px;line-height:1.75}
+.deploy-card p:last-child{margin-bottom:0}
+.deploy-card ul{display:grid;gap:8px;margin:0;padding:0;list-style:none}
+.deploy-card li{display:flex;align-items:center;gap:8px;color:#536176;font-size:12.5px}
+.deploy-card li::before{content:"";width:5px;height:5px;border-radius:50%;background:#93a7c7;flex:none}
+.backup-note{display:flex;align-items:flex-start;gap:13px;padding:18px 20px;border:1px solid #dfe8f5;border-radius:14px;background:#f8fbff}
+.backup-note svg{width:19px;height:19px;margin-top:2px;color:var(--accent);flex:none}
+.backup-note b{display:block;margin-bottom:3px;color:var(--ink);font-size:13.5px;font-weight:650}
+.backup-note span{display:block;color:#68758a;font-size:12.5px;line-height:1.7}
+
+/* download */
+.download-grid{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:56px;align-items:center}
+.download-meta{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 16px}
+.download-meta span{padding:4px 10px;border:1px solid #dbe5f5;border-radius:999px;background:#fff;color:#4f6180;font-size:11.5px;font-weight:600}
+.download-note{margin:0;color:#758196;font-size:12.5px;line-height:1.75;max-width:460px}
+.download-cards{display:grid;gap:12px}
+.download-card{display:flex;align-items:center;justify-content:space-between;gap:22px;padding:20px 22px;border:1px solid var(--line);border-radius:15px;background:#fff;box-shadow:0 8px 24px -20px rgba(15,23,42,.32)}
+.download-info{min-width:0}
+.download-info .arch{display:inline-block;margin-bottom:7px;padding:2px 8px;border-radius:5px;background:#f1f5fb;color:#52637d;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;font-weight:600}
+.download-info h3{margin:0 0 6px;color:var(--ink);font-size:15.5px;font-weight:670}
+.download-info p{margin:0;color:#6a7689;font-size:12.5px;line-height:1.65}
+.download-card .btn{flex:none;height:38px;padding:0 14px;font-size:13px}
+.download-card .btn svg{width:15px;height:15px}
+
+/* footer */
+footer{border-top:1px solid var(--line);background:#fff}
+.footer-main{display:grid;grid-template-columns:1.4fr .7fr .7fr;gap:44px;padding:48px 0 34px}
+.footer-brand{display:flex;align-items:center;gap:10px;margin-bottom:12px;color:var(--ink);font-size:15px;font-weight:700}
+.footer-brand .brand-mark{width:28px;height:28px;border-radius:8px}
+.footer-brand .brand-mark svg{width:17px;height:17px}
+.footer-blurb{max-width:330px;margin:0;color:#778396;font-size:13px;line-height:1.75}
+.footer-col h4{margin:0 0 12px;color:#556173;font-size:11px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase}
+.footer-col a{display:block;margin-bottom:8px;color:#6c798d;font-size:13px}
+.footer-col a:hover{color:var(--ink)}
+.footer-bottom{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:17px 0 23px;border-top:1px solid #eef2f7;color:#8a96a8;font-size:12px;flex-wrap:wrap}
+.footer-bottom a:hover{color:var(--ink)}
+
+@media(max-width:980px){
+  .hero-inner{grid-template-columns:1fr;gap:48px;padding:64px 0 58px}
+  .visual-shell{max-width:560px;margin:0 auto}
+  .feature-grid{grid-template-columns:repeat(2,1fr)}
+  .arch-grid,.case-grid,.deploy-grid,.download-grid{grid-template-columns:1fr;gap:36px}
+  .case-head{position:static}
+  .nav-links{display:none}
+}
+@media(max-width:680px){
+  .wrap{width:min(100% - 32px,1120px)}
+  .nav{height:62px}
+  .nav-actions .btn-ghost{display:none}
+  .nav-actions .btn{height:36px;padding:0 13px;font-size:13px}
+  .hero-inner{padding:48px 0 46px}
+  h1{letter-spacing:-1px}
+  .lede{font-size:15px}
+  .hero-cta{gap:10px}
+  .hero-cta .text-link{margin-left:0;width:100%}
+  .visual-shell{padding:13px;border-radius:18px}
+  .visual-card{padding:14px;border-radius:12px}
+  .client-grid{grid-template-columns:repeat(2,1fr)}
+  .float-card{display:none}
+  .protocol-strip .wrap{padding:18px 0}
+  .section{padding:64px 0}
+  .section-head{margin-bottom:28px}
+  .head-row{display:block}
+  .feature-grid{grid-template-columns:1fr;gap:12px}
+  .feature{padding:22px 20px}
+  .feature .index{top:22px;right:20px}
+  .core-grid{grid-template-columns:repeat(2,1fr)}
+  .protocol-row{grid-template-columns:1fr;gap:5px;padding:18px 0}
+  .download-card{align-items:flex-start;flex-direction:column;gap:14px}
+  .download-card .btn{width:100%}
+  .protocol-tag{display:none}
+  .case-row{grid-template-columns:40px 1fr;gap:10px}
+  .footer-main{grid-template-columns:1fr 1fr;gap:28px;padding:36px 0 24px}
+  .footer-main .footer-blurb{grid-column:1 / -1}
+  .footer-bottom{display:block}
+  .footer-bottom span{display:block;margin-bottom:6px}
+}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *{transition:none!important}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">跳到主要内容</a>
+
+<header class="site-header">
+  <div class="wrap nav">
+    <a class="brand" href="/" aria-label="fnOS OSS 首页">
+      <span class="brand-mark"><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="26" cy="30" r="11" fill="none" stroke="#ffffff" stroke-width="5"/><rect x="29" y="30" width="12" height="12" rx="3" fill="#93c5fd"/></svg></span>
+      <span>fnOS OSS</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="#features">产品特性</a>
+      <a href="#architecture">系统架构</a>
+      <a href="#protocols">接入协议</a>
+      <a href="#deploy">部署指南</a>
+    </nav>
+    <div class="nav-actions">
+      <a class="btn btn-primary" href="#download">下载 fpk</a>
+      <a class="btn btn-dark" href="https://github.com/Contribuv/fnos-oss" target="_blank" rel="noreferrer">GitHub <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg></a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="wrap hero-inner">
+      <div>
+        <span class="eyebrow"><span class="dot"></span>飞牛 NAS 原生适配 · 兼容 S3</span>
+        <h1>把对象存储，<br>放进<span class="accent">自己的 NAS</span>。</h1>
+        <p class="lede">fnOS OSS 是一款为飞牛 NAS 与自托管场景设计的轻量对象存储。单二进制运行，把版本控制、加密、生命周期、多协议访问和纠删自愈放在一个服务里，数据始终留在自己手里。</p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="#download">下载 fpk <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 20h14"/></svg></a>
+          <a class="btn btn-ghost" href="#features">查看核心能力</a>
+          <a class="text-link" href="https://github.com/Contribuv/fnos-oss" target="_blank" rel="noreferrer">GitHub 源码 <span>↗</span></a>
+        </div>
+        <ul class="hero-points">
+          <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7"/></svg>兼容 Amazon S3</li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7"/></svg>Docker 与 fnOS</li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7"/></svg>不依赖外部数据库</li>
+        </ul>
+      </div>
+
+      <div class="visual-shell" aria-label="fnOS OSS 能力结构示意">
+        <div class="visual-card">
+          <div class="vc-head">
+            <div class="vc-title"><span class="dot"></span>访问与保护结构</div>
+            <span class="vc-badge">单服务运行</span>
+          </div>
+          <p class="vc-label">客户端与工具</p>
+          <div class="client-grid">
+            <span class="client">S3 SDK</span>
+            <span class="client">rclone</span>
+            <span class="client">WebDAV</span>
+            <span class="client">SFTP</span>
+          </div>
+          <div class="flow">统一接入</div>
+          <div class="core-band">
+            <div class="core-head">
+              <div class="core-name"><span class="mini-mark"><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="26" cy="30" r="11" fill="none" stroke="#ffffff" stroke-width="5"/><rect x="29" y="30" width="12" height="12" rx="3" fill="#93c5fd"/></svg></span>fnOS OSS</div>
+              <span class="core-note">对象存储内核</span>
+            </div>
+            <div class="core-tags">
+              <span>版本控制</span><span>对象锁</span><span>服务端加密</span><span>生命周期</span><span>复制</span><span>纠删自愈</span>
+            </div>
+          </div>
+          <div class="flow">数据落盘</div>
+          <div class="storage-row">
+            <div class="storage"><b>对象目录</b>本地数据卷</div>
+            <div class="storage"><b>文件夹桶</b>飞牛共享目录</div>
+            <div class="storage"><b>元数据</b>bbolt 单文件</div>
+          </div>
+        </div>
+        <div class="float-card float-a">
+          <span class="fc-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></span>
+          <span><b>版本与对象锁</b><small>保留历史，保护重要数据</small></span>
+        </div>
+        <div class="float-card float-b">
+          <span class="fc-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <span><b>纠删与自愈</b><small>分片存储，坏片可修复</small></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="protocol-strip" aria-label="支持的接入协议">
+    <div class="wrap">
+      <span class="strip-label">五类入口，一套存储</span>
+      <div class="strip-chips">
+        <span class="chip primary"><i></i>Amazon S3</span>
+        <span class="chip"><i></i>WebDAV</span>
+        <span class="chip"><i></i>FTP</span>
+        <span class="chip"><i></i>SFTP</span>
+        <span class="chip"><i></i>Swift</span>
+      </div>
+      <span class="strip-note">同一套桶与密钥，覆盖应用、脚本和文件管理器。</span>
+    </div>
+  </section>
+
+  <section class="section" id="features">
+    <div class="wrap">
+      <div class="section-head head-row">
+        <div>
+          <p class="kicker">Features · 01</p>
+          <h2>为长期保存数据准备的基础能力</h2>
+        </div>
+        <p class="section-intro">不堆砌概念，把对象存储真正会用到的能力做扎实：访问、保护、迁移、恢复，以及日常运行需要的可见性。</p>
+      </div>
+
+      <div class="feature-grid">
+        <article class="feature">
+          <span class="index">01</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="6" rx="2"/><rect x="4" y="13" width="16" height="6" rx="2"/><path d="M8 8h.01M8 16h.01M12 8h4M12 16h4"/></svg></span>
+          <h3>S3 API 兼容</h3>
+          <p>支持 SigV4 签名、预签名上传下载、分片上传、对象复制与批量删除，常见 S3 客户端、SDK 和 rclone 可直接接入。</p>
+        </article>
+        <article class="feature">
+          <span class="index">02</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7"/><path d="M4 4v4h4"/><path d="M12 8v4l3 2"/></svg></span>
+          <h3>版本控制与对象锁</h3>
+          <p>开启桶级版本控制，覆盖与删除都会留下历史版本；支持 GOVERNANCE、COMPLIANCE 保留策略和 Legal Hold。</p>
+        </article>
+        <article class="feature">
+          <span class="index">03</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/><rect x="9.5" y="11.5" width="5" height="4.5" rx="1"/><path d="M10.8 11.5v-1a1.2 1.2 0 0 1 2.4 0v1"/></svg></span>
+          <h3>服务端加密</h3>
+          <p>提供 SSE-S3、本地密钥库、外部 KMS 信封加密，以及客户自带密钥的 SSE-C；加密与解密由服务端透明处理。</p>
+        </article>
+        <article class="feature">
+          <span class="index">04</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/><path d="M18 15v4M16 17h4"/></svg></span>
+          <h3>生命周期与配额</h3>
+          <p>按前缀与标签设置过期规则，自动清理过期对象和非当前版本；桶配额为每次写入把关，超出上限会被拒绝。</p>
+        </article>
+        <article class="feature">
+          <span class="index">05</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="6" height="6" rx="1.5"/><rect x="14" y="13" width="6" height="6" rx="1.5"/><path d="M10 8h4a2 2 0 0 1 2 2v3M14 16h-4a2 2 0 0 1-2-2v-3"/></svg></span>
+          <h3>复制与纠删自愈</h3>
+          <p>支持桶间、跨实例复制与失败任务自动重试；对象可采用 Reed-Solomon 分片存储，巡检校验并修复损坏或缺失的分片。</p>
+        </article>
+        <article class="feature">
+          <span class="index">06</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M12 7v4M12 11 5.8 16.2M12 11l6.2 5.2"/></svg></span>
+          <h3>多协议访问</h3>
+          <p>除 S3 外提供 WebDAV、FTP、SFTP 与 Swift 接口，方便文件管理器、扫描仪、旧设备和已有应用接入同一套存储。</p>
+        </article>
+        <article class="feature">
+          <span class="index">07</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h4l2 2h6a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 18 19H6a2.5 2.5 0 0 1-2.5-2.5z"/><path d="M8 13h8"/></svg></span>
+          <h3>文件夹桶</h3>
+          <p>可直接绑定飞牛共享目录作为桶根，对象以普通文件保存；已有数据无需迁移，也能在目录中新建存储桶子目录。</p>
+        </article>
+        <article class="feature">
+          <span class="index">08</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M8 10h2M12 10h4"/></svg></span>
+          <h3>飞牛原生适配</h3>
+          <p>从飞牛桌面直接打开应用，沿用系统登录状态；日常使用不需要记住额外入口，部署方式也更贴近 NAS 的使用习惯。</p>
+        </article>
+        <article class="feature">
+          <span class="index">09</span>
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/><path d="m4 9 6-4 6 7 5-5"/></svg></span>
+          <h3>日志与可观测</h3>
+          <p>提供健康检查、Prometheus 指标、操作审计日志与 Webhook 通知，运行状态、访问记录与重要事件都能及时看到。</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section soft" id="architecture">
+    <div class="wrap arch-grid">
+      <div class="arch-copy">
+        <p class="kicker">Architecture · 02</p>
+        <h2>一个二进制，三层清晰分工</h2>
+        <p class="section-intro">把复杂度收在服务内部，对外只暴露稳定、熟悉的接口。协议、存储内核与数据落盘各司其职，部署和备份都保持简单。</p>
+        <ul class="arch-list">
+          <li><b>接入层</b><span>S3、WebDAV、FTP、SFTP、Swift 共用同一套桶、密钥与访问控制，客户端按需选择。</span></li>
+          <li><b>存储内核</b><span>版本控制、对象锁、加密、生命周期、配额、复制与纠删自愈都在服务端完成，无需改造应用。</span></li>
+          <li><b>数据层</b><span>元数据存放在本地 bbolt，对象可放在数据目录，也可直接绑定飞牛共享文件夹，保留普通文件形态。</span></li>
+          <li><b>运行可见性</b><span>健康检查、Prometheus 指标、审计日志与 Webhook 通知，配合定时生命周期清理与分片巡检。</span></li>
+        </ul>
+      </div>
+
+      <div class="arch-diagram" aria-label="系统架构示意">
+        <div class="arch-layer">
+          <div class="layer-label"><span>接入层</span><span class="tiny">protocols</span></div>
+          <div class="layer-items">
+            <span>S3 API</span><span>WebDAV</span><span>FTP</span><span>SFTP</span><span>Swift</span>
+          </div>
+        </div>
+        <div class="arch-arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 4v15M6 13l6 6 6-6"/></svg></div>
+        <div class="arch-layer core">
+          <div class="layer-label"><span>存储内核</span><span class="tiny">fnOS OSS</span></div>
+          <div class="core-grid">
+            <span>版本控制</span><span>对象锁</span><span>加密 / KMS</span><span>生命周期</span>
+            <span>桶配额</span><span>复制队列</span><span>纠删自愈</span><span>审计</span>
+          </div>
+        </div>
+        <div class="arch-arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 4v15M6 13l6 6 6-6"/></svg></div>
+        <div class="arch-layer">
+          <div class="layer-label"><span>数据层</span><span class="tiny">storage</span></div>
+          <div class="data-row">
+            <span>bbolt 元数据</span><span>本地对象</span><span>飞牛共享目录</span><span>RS 纠删分片</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="use-cases">
+    <div class="wrap case-grid">
+      <div class="case-head">
+        <p class="kicker">Use Cases · 03</p>
+        <h2>一台 NAS，<br>几种安静的用法</h2>
+        <p class="section-intro">不需要复杂集群，也不用把数据交给外部服务。常见的个人存储需求，在一个应用里就能安排妥当。</p>
+      </div>
+      <div class="case-list">
+        <article class="case-row">
+          <span class="case-num">01</span>
+          <div>
+            <h3>备份与长期归档</h3>
+            <p>照片、文档和设备备份集中存放。版本控制保留误删或覆盖前的副本，对象锁为重要资料加上一层保留时间；生命周期规则负责定期清理过期内容。</p>
+          </div>
+        </article>
+        <article class="case-row">
+          <span class="case-num">02</span>
+          <div>
+            <h3>影音与资料库</h3>
+            <p>通过 S3 或 WebDAV 接入媒体库、阅读器和同步工具。按前缀和标签管理目录，用桶配额控制空间，让大容量资料也能有条不紊。</p>
+          </div>
+        </article>
+        <article class="case-row">
+          <span class="case-num">03</span>
+          <div>
+            <h3>自建应用的对象存储</h3>
+            <p>支持 S3 的笔记、文档、图床、下载工具可以直接接入。已有飞牛共享目录也可以绑定为文件夹桶，原文件原地使用，不必先搬运一遍。</p>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section soft" id="protocols">
+    <div class="wrap">
+      <div class="section-head head-row">
+        <div>
+          <p class="kicker">Protocols · 04</p>
+          <h2>常用协议，同一套桶与权限</h2>
+        </div>
+        <p class="section-intro">应用用 S3，文件管理器用 WebDAV，老设备用 FTP，脚本走 SFTP。入口可以不同，数据与访问控制保持一致。</p>
+      </div>
+      <div class="protocol-list">
+        <div class="protocol-row">
+          <div class="protocol-name">Amazon S3 <code>s3://</code></div>
+          <div class="protocol-desc">覆盖对象读写、分片上传、预签名链接、版本与对象锁；rclone、常用 SDK 和备份工具可直接连接。</div>
+          <span class="protocol-tag">应用与自动化</span>
+        </div>
+        <div class="protocol-row">
+          <div class="protocol-name">WebDAV <code>http(s)://</code></div>
+          <div class="protocol-desc">像挂载网络磁盘一样浏览和读写存储桶，适合系统文件管理器、同步盘与文档阅读类应用。</div>
+          <span class="protocol-tag">文件与同步</span>
+        </div>
+        <div class="protocol-row">
+          <div class="protocol-name">FTP <code>ftp://</code></div>
+          <div class="protocol-desc">兼容老设备和扫描仪的传输方式，支持被动模式与端口范围配置，可沿用已有设备的工作流程。</div>
+          <span class="protocol-tag">传统设备</span>
+        </div>
+        <div class="protocol-row">
+          <div class="protocol-name">SFTP <code>sftp://</code></div>
+          <div class="protocol-desc">基于 SSH 的安全文件传输，适合命令行、脚本与自动化任务，用同一套密钥完成认证与范围控制。</div>
+          <span class="protocol-tag">命令行与脚本</span>
+        </div>
+        <div class="protocol-row">
+          <div class="protocol-name">Swift <code>/v1/AUTH_*</code></div>
+          <div class="protocol-desc">面向 OpenStack 生态的容器与对象访问接口，为已有 Swift 工具和脚本提供接入方式。</div>
+          <span class="protocol-tag">OpenStack 生态</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+    <section class="section" id="download">
+    <div class="wrap download-grid">
+      <div class="download-copy">
+        <p class="kicker">Download · 05</p>
+        <h2>下载飞牛安装包</h2>
+        <p class="section-intro">选择设备架构下载 fpk 安装包。当前提供 x86_64 与 ARM64 两个版本，适合在飞牛 fnOS 本地安装与体验。</p>
+        <div class="download-meta"><span>版本 v1.0.44</span><span>格式 fpk</span><span>本地安装</span></div>
+        <p class="download-note">安装包未签名，安装时需在飞牛应用中心确认来源；升级或安装前建议先备份应用数据目录。</p>
+      </div>
+      <div class="download-cards">
+        <div class="download-card">
+          <div class="download-info"><span class="arch">x86_64</span><h3>fnOS x86_64 安装包</h3><p>适用于常见 Intel / AMD 架构的飞牛 NAS 设备。</p></div>
+          <a class="btn btn-primary" href="/download/fnos-oss_1.0.44_x86.fpk" download>下载 x86_64 fpk <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 20h14"/></svg></a>
+        </div>
+        <div class="download-card">
+          <div class="download-info"><span class="arch">ARM64</span><h3>fnOS ARM64 安装包</h3><p>适用于 ARM64 架构的飞牛 NAS 设备。</p></div>
+          <a class="btn btn-primary" href="/download/fnos-oss_1.0.44_arm.fpk" download>下载 ARM64 fpk <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 20h14"/></svg></a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+<section class="section soft" id="deploy">
+    <div class="wrap">
+      <div class="deploy-grid">
+        <div class="deploy-copy">
+          <p class="kicker">Deploy · 06</p>
+          <h2>从一条命令开始</h2>
+          <p class="section-intro">准备数据目录，通过 Docker Compose 启动即可。飞牛用户也可以安装 fpk 套件，让应用入口直接出现在飞牛桌面。</p>
+          <div class="terminal" aria-label="Docker 快速启动命令">
+            <div class="terminal-head">
+              <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span>快速启动</span>
+            </div>
+            <div class="terminal-body">
+              <div><span class="comment"># 准备持久化目录</span></div>
+              <div><span class="prompt">$</span> mkdir -p data</div>
+              <div><span class="prompt">$</span> chown -R 1000:1000 data</div>
+              <div><span class="comment"># 启动服务</span></div>
+              <div><span class="prompt">$</span> docker compose up -d --build</div>
+            </div>
+          </div>
+          <ul class="deploy-points">
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7"/></svg>单二进制服务，元数据与对象都在数据目录中，不依赖外部数据库。</li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7"/></svg>健康检查、指标与审计日志内建，方便接入已有的监控与通知。</li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7"/></svg>升级前复制数据目录即可完成备份；使用文件夹桶时，原始文件仍保持普通目录结构。</li>
+          </ul>
+        </div>
+
+        <div class="deploy-cards">
+          <div class="deploy-card">
+            <div class="deploy-card-head">
+              <h3>Docker Compose</h3>
+              <span class="pill">自托管</span>
+            </div>
+            <p>适合已有 Docker 环境的飞牛 NAS 与 Linux 主机，把数据目录挂载到持久化位置即可开始使用。</p>
+            <ul>
+              <li>数据卷持久化，容器重建不丢数据</li>
+              <li>内置健康检查，方便接入监控</li>
+              <li>支持 amd64 与 arm64 构建</li>
+            </ul>
+          </div>
+          <div class="deploy-card">
+            <div class="deploy-card-head">
+              <h3>飞牛 fnOS</h3>
+              <span class="pill">原生应用</span>
+            </div>
+            <p>安装 fpk 套件后，应用入口直接出现在飞牛桌面。沿用系统登录状态打开界面，存储桶可绑定共享文件夹。</p>
+            <ul>
+              <li>从飞牛桌面直接进入应用</li>
+              <li>在已授权的共享目录中新建存储桶目录</li>
+              <li>对象以普通文件保存，已有资料无需迁移</li>
+            </ul>
+          </div>
+          <div class="backup-note">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/><path d="m8.5 12 2.3 2.3 4.7-4.7"/></svg>
+            <span><b>备份，就是复制一个目录</b><span>数据目录里放着元数据库与对象文件。升级、迁移或换机之前复制该目录即可；使用文件夹桶时，文件原本就在共享文件夹中。</span></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="footer-main">
+      <div>
+        <div class="footer-brand">
+          <span class="brand-mark"><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="26" cy="30" r="11" fill="none" stroke="#ffffff" stroke-width="5"/><rect x="29" y="30" width="12" height="12" rx="3" fill="#93c5fd"/></svg></span>
+          <span>fnOS OSS</span>
+        </div>
+        <p class="footer-blurb">面向飞牛 NAS 与自托管场景的轻量对象存储。把数据放在自己的设备上，同时保留熟悉的对象存储接口。</p>
+      </div>
+      <div class="footer-col">
+        <h4>页面</h4>
+        <a href="#features">产品特性</a>
+        <a href="#architecture">系统架构</a>
+        <a href="#protocols">接入协议</a>
+        <a href="#deploy">部署指南</a>
+      </div>
+      <div class="footer-col">
+        <h4>项目</h4>
+        <a href="https://github.com/Contribuv/fnos-oss" target="_blank" rel="noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/Contribuv/fnos-oss" target="_blank" rel="noreferrer">更新记录</a>
+        <a href="https://github.com/Contribuv/fnos-oss/issues" target="_blank" rel="noreferrer">问题反馈</a>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 fnOS OSS · 轻量对象存储</span>
+      <span><a href="https://github.com/Contribuv/fnos-oss" target="_blank" rel="noreferrer">基于 Contribuv/fnos-oss 二次开发</a></span>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

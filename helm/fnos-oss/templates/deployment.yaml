@@ -1,0 +1,96 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fnos-oss.fullname" . }}
+  labels:
+    {{- include "fnos-oss.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "fnos-oss.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fnos-oss.selectorLabels" . | nindent 8 }}
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: fnos-oss
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            readOnlyRootFilesystem: false
+          ports:
+            - name: s3
+              containerPort: 9100
+            - name: admin
+              containerPort: 9101
+          env:
+            - name: OSS_DATA_DIR
+              value: /data
+            - name: OSS_REGION
+              value: us-east-1
+            - name: OSS_AUTH_MODE
+              value: {{ .Values.auth.mode | quote }}
+            - name: OSS_ADMIN_USER
+              value: {{ .Values.auth.adminUser | quote }}
+            - name: OSS_GATEWAY_PREFIX
+              value: {{ .Values.gateway.prefix | quote }}
+            {{- if .Values.auth.trustedProxies }}
+            - name: OSS_TRUSTED_PROXIES
+              value: {{ join "," .Values.auth.trustedProxies | quote }}
+            {{- end }}
+            {{- if .Values.auth.adminPassword }}
+            - name: OSS_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fnos-oss.fullname" . }}-auth
+                  key: OSS_ADMIN_PASSWORD
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "fnos-oss.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

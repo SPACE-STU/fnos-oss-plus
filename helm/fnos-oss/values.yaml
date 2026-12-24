@@ -1,0 +1,44 @@
+image:
+  repository: fnos-oss
+  tag: local
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+persistence:
+  enabled: true
+  size: 50Gi
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+
+service:
+  s3:
+    type: ClusterIP
+    port: 9100
+  admin:
+    enabled: true
+    type: ClusterIP
+    port: 9101
+
+auth:
+  mode: local
+  adminUser: admin
+  # Leave empty to let the server generate an initial password written to
+  # /data/initial-admin-password inside the data volume.
+  adminPassword: ""
+  trustedProxies: []
+
+gateway:
+  prefix: "/"
+
+ingress:
+  enabled: false
+  className: ""
+  hosts: []
+  tls: []
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

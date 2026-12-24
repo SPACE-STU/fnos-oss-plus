@@ -1,0 +1,45 @@
+services:
+  fnos-oss:
+    build:
+      context: .
+      args:
+        VERSION: "1.0.44"
+    image: fnos-oss:local
+    container_name: fnos-oss
+    restart: unless-stopped
+    ports:
+      - "9100:9100"   # S3 API
+      - "9101:9101"   # 管理控制台（本地账号登录）
+      - "9180:9180"   # WebDAV（S3 AccessKey/SecretKey 作为 Basic 认证）
+      - "9190:9190"   # Swift 网关
+      - "9121:9121"   # FTP 网关（明文，内网使用）
+      - "30000-30010:30000-30010"  # FTP 被动模式数据端口
+      - "9122:9122"   # SFTP 网关（SSH 密码认证）
+      - "9102:9102"   # Reed-Solomon 分片节点端点（需配置 OSS_SHARD_LISTEN 与 erasureToken）
+    environment:
+      OSS_DATA_DIR: /data
+      OSS_ADMIN_LISTEN: 0.0.0.0:9101
+      OSS_ADMIN_PATH: /console         # 公网根路径 / 为官网宣传页，后台位于该路径
+      OSS_AUTH_MODE: auto          # auto | local | gateway | proxy
+      OSS_ADMIN_USER: admin
+      # OSS_ADMIN_PASSWORD: "首次启动前设置；不设置则随机生成并写入 /data/initial-admin-password"
+      OSS_REGION: us-east-1
+      OSS_LOG_LEVEL: info
+      OSS_WEBDAV_LISTEN: "0.0.0.0:9180"
+      OSS_SWIFT_LISTEN: "0.0.0.0:9190"
+      OSS_FTP_LISTEN: "0.0.0.0:9121"
+      OSS_FTP_PASV_PORTS: "30000-30010"
+      # OSS_FTP_PASV_ADDR: "192.168.1.10"  # 跨主机/NAT 时填写客户端可达的宿主机 IPv4
+      OSS_SFTP_LISTEN: "0.0.0.0:9122"
+      OSS_SHARD_LISTEN: "0.0.0.0:9102"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      # 如需挂载宿主机目录作为文件桶，可按需增加：
+      # - /host/photos:/vol1/photos
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9101/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

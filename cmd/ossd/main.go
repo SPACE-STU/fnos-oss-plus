@@ -19,12 +19,17 @@ import (
 	"fnososs/internal/admin"
 	"fnososs/internal/config"
 	"fnososs/internal/fnos"
+	"fnososs/internal/ftp"
 	"fnososs/internal/logs"
+	"fnososs/internal/observability"
 	"fnososs/internal/restore"
 	"fnososs/internal/s3"
+	"fnososs/internal/sftp"
 	"fnososs/internal/store"
+	"fnososs/internal/swift"
 	"fnososs/internal/trimapi"
 	"fnososs/internal/version"
+	"fnososs/internal/webdav"
 )
 
 func main() {
@@ -113,9 +118,108 @@ func main() {
 	}
 	adminServer := admin.New(st, cfg, started, activity, proxyLog)
 	adminServer.RootsFallback = rootsFallback
+	s3Server.Audit = adminServer.Audit
+
+	// Local administrator bootstrap for Docker/standalone deployments. In the
+	// native fnOS package the console is opened through the unified gateway and
+	// no local password is needed; the credential still exists for recovery.
+	if pwFile, err := adminServer.Auth.Bootstrap(); err != nil {
+		logger.Error("bootstrap admin credential", "error", err)
+	} else if pwFile != "" {
+		logger.Warn("generated initial admin password; change it after first login", "file", pwFile)
+	}
+	logger.Info("admin authentication mode", "mode", adminServer.Auth.Mode())
+
+	if *adminAddr == "" {
+		*adminAddr = cfg.AdminListen
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	metrics := observability.NewMetrics()
+	s3Route := func(r *http.Request) string {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			return "list-buckets"
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			return "create-upload"
+		case r.Method == http.MethodPut && r.URL.Query().Has("uploadId"):
+			return "upload-part"
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploadId"):
+			return "complete-upload"
+		case r.Method == http.MethodDelete && r.URL.Query().Has("uploadId"):
+			return "abort-upload"
+		case r.Method == http.MethodGet && r.URL.Query().Has("uploads"):
+			return "list-uploads"
+		case r.Method == http.MethodPost && r.URL.Query().Get("delete") != "":
+			return "delete-objects"
+		case r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "":
+			return "copy-object"
+		case r.Method == http.MethodPut:
+			return "put-object"
+		case r.Method == http.MethodGet || r.Method == http.MethodHead:
+			return "get-object"
+		case r.Method == http.MethodDelete:
+			return "delete"
+		}
+		return r.Method
+	}
+	adminRoute := func(r *http.Request) string {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(r.URL.Path, "/api/") {
+			return "api"
+		}
+		return "static"
+	}
+	s3Handler := observability.Instrument(metrics, "s3", s3Server, s3Route)
+	adminHandler := observability.Instrument(metrics, "admin", adminServer, adminRoute)
+	adminMux := http.NewServeMux()
+	observability.Register(adminMux, metrics, "admin", func() error {
+		_, err := st.Stats()
+		return err
+	})
+	adminMux.Handle("/", adminHandler)
+
+	// Retry failed replication pushes with exponential backoff.
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			if ok, failed, qerr := st.ProcessReplicationQueue(time.Now(), 50); qerr != nil {
+				logger.Warn("replication queue failed", "error", qerr)
+			} else if ok > 0 || failed > 0 {
+				logger.Info("replication queue processed", "ok", ok, "failed", failed)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	// Expire objects in buckets with LifecycleDays configured.
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for {
+			if n, err := st.SweepLifecycle(time.Now()); err != nil {
+				logger.Warn("lifecycle sweep failed", "error", err)
+			} else if n > 0 {
+				logger.Info("lifecycle sweep removed expired objects", "count", n)
+			}
+			if healed, herr := st.HealErasure(); herr != nil {
+				logger.Warn("erasure heal scan failed", "error", herr)
+			} else if healed > 0 {
+				logger.Info("erasure heal repaired entries", "count", healed)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 
 	errs := make(chan error, 8)
 	servers := []*http.Server{}
@@ -127,7 +231,7 @@ func main() {
 		os.Exit(1)
 	}
 	s3HTTP := &http.Server{
-		Handler:           s3Server,
+		Handler:           s3Handler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -139,8 +243,89 @@ func main() {
 		}
 	}()
 
+	if cfg.ShardListen != "" {
+		hln, err := net.Listen("tcp", cfg.ShardListen)
+		if err != nil {
+			logger.Error("listen for erasure shard traffic", "addr", cfg.ShardListen, "error", err)
+			os.Exit(1)
+		}
+		shardHandler := observability.Instrument(metrics, "shards", http.HandlerFunc(st.ServeShardHTTP), func(r *http.Request) string { return "shards" })
+		shardHTTP := &http.Server{Handler: shardHandler, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+		servers = append(servers, shardHTTP)
+		go func() {
+			logger.Info("erasure shard endpoint listening", "addr", cfg.ShardListen)
+			if err := shardHTTP.Serve(hln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errs <- err
+			}
+		}()
+	}
+
+	if cfg.WebDAVListen != "" {
+		dln, err := net.Listen("tcp", cfg.WebDAVListen)
+		if err != nil {
+			logger.Error("listen for WebDAV traffic", "addr", cfg.WebDAVListen, "error", err)
+			os.Exit(1)
+		}
+		davHandler := observability.Instrument(metrics, "webdav", &webdav.Handler{Store: st, Logger: logger}, func(r *http.Request) string { return "webdav" })
+		davHTTP := &http.Server{Handler: davHandler, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+		servers = append(servers, davHTTP)
+		go func() {
+			logger.Info("WebDAV endpoint listening", "addr", cfg.WebDAVListen)
+			if err := davHTTP.Serve(dln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errs <- err
+			}
+		}()
+	}
+
 	// Optional built-in HTTPS reverse proxy. It shares the S3 handler, so it is
 	// an alternative entry point rather than a second storage server.
+	if cfg.SwiftListen != "" {
+		sln, err := net.Listen("tcp", cfg.SwiftListen)
+		if err != nil {
+			logger.Error("listen for Swift traffic", "addr", cfg.SwiftListen, "error", err)
+			os.Exit(1)
+		}
+		swiftHandler := observability.Instrument(metrics, "swift", &swift.Handler{Store: st}, func(r *http.Request) string { return "swift" })
+		swiftHTTP := &http.Server{Handler: swiftHandler, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+		servers = append(servers, swiftHTTP)
+		go func() {
+			logger.Info("Swift endpoint listening", "addr", cfg.SwiftListen)
+			if err := swiftHTTP.Serve(sln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errs <- err
+			}
+		}()
+	}
+
+	if cfg.FTPListen != "" {
+		fln, err := net.Listen("tcp", cfg.FTPListen)
+		if err != nil {
+			logger.Error("listen for FTP traffic", "addr", cfg.FTPListen, "error", err)
+			os.Exit(1)
+		}
+		ftpSrv := &ftp.Server{Store: st, Logger: logger, PassiveAddr: cfg.FTPPasvAddr, PassivePorts: cfg.FTPPasvPorts}
+		go func() {
+			logger.Info("FTP endpoint listening", "addr", cfg.FTPListen)
+			if err := ftpSrv.Serve(fln); err != nil {
+				errs <- err
+			}
+		}()
+	}
+
+	if cfg.SFTPListen != "" {
+		sln2, err := net.Listen("tcp", cfg.SFTPListen)
+		if err != nil {
+			logger.Error("listen for SFTP traffic", "addr", cfg.SFTPListen, "error", err)
+			os.Exit(1)
+		}
+		sftpSrv := &sftp.Server{Store: st, Logger: logger}
+		go func() {
+			logger.Info("SFTP endpoint listening", "addr", cfg.SFTPListen)
+			if err := sftpSrv.Serve(sln2); err != nil {
+				errs <- err
+			}
+		}()
+	}
+
 	if settings, err := st.Settings(); err != nil {
 		logger.Warn("read settings for builtin reverse proxy", "error", err)
 		proxyLog.Add("warn", "读取反向代理设置失败，未启动 HTTPS 入口", err.Error())
@@ -183,7 +368,7 @@ func main() {
 				logger.Error("listen on gateway socket", "path", cfg.SocketPath, "error", err)
 				os.Exit(1)
 			}
-			adminHTTP := &http.Server{Handler: adminServer, ReadHeaderTimeout: 30 * time.Second}
+			adminHTTP := &http.Server{Handler: adminMux, ReadHeaderTimeout: 30 * time.Second}
 			servers = append(servers, adminHTTP)
 			go func() {
 				logger.Info("admin console listening on gateway socket", "path", cfg.SocketPath, "prefix", cfg.GatewayPrefix)
@@ -200,10 +385,10 @@ func main() {
 			logger.Error("listen for admin console", "addr", *adminAddr, "error", err)
 			os.Exit(1)
 		}
-		adminHTTP := &http.Server{Handler: adminServer, ReadHeaderTimeout: 30 * time.Second}
+		adminHTTP := &http.Server{Handler: adminMux, ReadHeaderTimeout: 30 * time.Second}
 		servers = append(servers, adminHTTP)
 		go func() {
-			logger.Warn("admin console exposed on TCP (development only)", "addr", *adminAddr)
+			logger.Info("admin console listening on TCP", "addr", *adminAddr)
 			if err := adminHTTP.Serve(aln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errs <- err
 			}

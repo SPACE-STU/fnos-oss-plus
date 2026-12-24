@@ -27,7 +27,11 @@ func archiveAdmin(t *testing.T) *Admin {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	st.SetAllowedRoots([]string{os.TempDir()})
-	return New(st, config.Default(), time.Now(), NewActivity(10), NewProxyLog(10))
+	// Simulate requests forwarded by the fnOS unified gateway so X-Trim-*
+	// identity headers are trusted (the helper uses httptest's 192.0.2.1).
+	cfg := config.Default()
+	cfg.TrustedProxies = []string{"192.0.2.0/24"}
+	return New(st, cfg, time.Now(), NewActivity(10), NewProxyLog(10))
 }
 
 func adminGet(t *testing.T, a *Admin, target string) *httptest.ResponseRecorder {

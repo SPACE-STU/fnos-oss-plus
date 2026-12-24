@@ -1,137 +1,25 @@
 package admin
 
 import (
-	"archive/tar"
-	"archive/zip"
-	"compress/gzip"
-	"context"
-	"crypto/md5"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"fnososs/internal/audit"
+	"fnososs/internal/auth"
+	"fnososs/internal/config"
+	"fnososs/internal/store"
+	"fnososs/internal/version"
+	"fnososs/internal/webui"
 	"io"
 	"io/fs"
 	"mime"
-	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	"fnososs/internal/config"
-	"fnososs/internal/fnos"
-	"fnososs/internal/s3"
-	"fnososs/internal/store"
-	"fnososs/internal/trimapi"
-	"fnososs/internal/version"
-	"fnososs/internal/webui"
 )
-
-type Activity struct {
-	mu      sync.Mutex
-	entries []s3.AccessLog
-	max     int
-}
-
-func NewActivity(max int) *Activity { return &Activity{max: max} }
-
-func (a *Activity) Add(e s3.AccessLog) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.entries = append(a.entries, e)
-	if len(a.entries) > a.max {
-		a.entries = a.entries[len(a.entries)-a.max:]
-	}
-}
-
-func (a *Activity) List(limit int) []s3.AccessLog {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if limit <= 0 || limit > len(a.entries) {
-		limit = len(a.entries)
-	}
-	out := make([]s3.AccessLog, 0, limit)
-	for i := len(a.entries) - 1; i >= 0 && len(out) < limit; i-- {
-		out = append(out, a.entries[i])
-	}
-	return out
-}
-
-func (a *Activity) CountLast(d time.Duration) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	cutoff := time.Now().Add(-d)
-	n := 0
-	for i := len(a.entries) - 1; i >= 0; i-- {
-		if a.entries[i].Time.Before(cutoff) {
-			break
-		}
-		n++
-	}
-	return n
-}
-
-// ProxyEvent is one lifecycle event of the built-in HTTPS entry point. Unlike
-// an access log it never contains individual requests: the proxy page only
-// answers "did it start, which certificate is loaded, and did it fail?".
-type ProxyEvent struct {
-	Time    time.Time `json:"time"`
-	Level   string    `json:"level"`
-	Message string    `json:"message"`
-	Detail  string    `json:"detail,omitempty"`
-}
-
-// ProxyLog keeps the newest lifecycle events in memory. It is deliberately
-// small: a restart clears it, which matches how the entry point itself works.
-type ProxyLog struct {
-	mu      sync.Mutex
-	entries []ProxyEvent
-	max     int
-}
-
-func NewProxyLog(max int) *ProxyLog {
-	if max <= 0 {
-		max = 100
-	}
-	return &ProxyLog{max: max}
-}
-
-func (p *ProxyLog) Add(level, message, detail string) {
-	if p == nil {
-		return
-	}
-	if level != "ok" && level != "warn" && level != "err" {
-		level = "ok"
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.entries = append(p.entries, ProxyEvent{
-		Time: time.Now(), Level: level, Message: message, Detail: detail,
-	})
-	if len(p.entries) > p.max {
-		p.entries = p.entries[len(p.entries)-p.max:]
-	}
-}
-
-func (p *ProxyLog) List(limit int) []ProxyEvent {
-	if p == nil {
-		return []ProxyEvent{}
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if limit <= 0 || limit > len(p.entries) {
-		limit = len(p.entries)
-	}
-	out := make([]ProxyEvent, 0, limit)
-	for i := len(p.entries) - 1; i >= 0 && len(out) < limit; i-- {
-		out = append(out, p.entries[i])
-	}
-	return out
-}
 
 type Admin struct {
 	Store    *store.Store
@@ -143,6 +31,8 @@ type Admin struct {
 	// at startup and the previous grant set is in use. The console shows a hint
 	// so an upgrade that reset the api-scope does not look like lost buckets.
 	RootsFallback bool
+	Auth          *auth.Manager
+	Audit         *audit.Log
 	assets        fs.FS
 }
 
@@ -154,30 +44,109 @@ func New(st *store.Store, cfg config.Config, started time.Time, act *Activity, p
 	if proxyLog == nil {
 		proxyLog = NewProxyLog(100)
 	}
-	return &Admin{Store: st, Cfg: cfg, Started: started, Activity: act, ProxyLog: proxyLog, assets: sub}
+	authMgr, err := auth.New(st, cfg)
+	if err != nil {
+		panic(err)
+	}
+	return &Admin{Store: st, Cfg: cfg, Started: started, Activity: act, ProxyLog: proxyLog, Auth: authMgr, Audit: audit.New(st.DataDir(), nil), assets: sub}
 }
 
 func (a *Admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p := a.adminPath(r.URL.Path)
+	orig := r.URL.Path
+	p := a.adminPath(orig)
 	if strings.HasPrefix(p, "/api/") {
 		a.serveAPI(w, r, p)
+		if a.Audit != nil && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions &&
+			!strings.HasPrefix(p, "/api/auth/") {
+			if id, ok := a.Auth.Identity(r); ok && id.Admin {
+				a.Audit.Append(audit.Entry{
+					Time: time.Now().UTC(), Surface: "admin", Action: "admin:" + r.Method + " " + p,
+					Actor: id.Username,
+				})
+			}
+		}
+		return
+	}
+	if strings.HasPrefix(orig, "/download/") {
+		a.serveDownload(w, r)
 		return
 	}
 	if p == "/" || p == "" {
-		a.serveFile(w, r, "index.html")
+		// The fnOS desktop still opens the console directly at the gateway
+		// prefix; public HTTP(S) visitors get the marketing page at / and the
+		// console under the configured admin path (default /console).
+		if a.underGatewayPrefix(orig) || a.isConsolePath(orig) {
+			a.serveFile(w, r, "index.html")
+		} else {
+			a.serveSite(w, r)
+		}
 		return
 	}
-	a.serveFile(w, r, strings.TrimPrefix(p, "/"))
+	if strings.HasPrefix(p, "/assets/") || p == "/assets" {
+		a.serveFile(w, r, strings.TrimPrefix(p, "/"))
+		return
+	}
+	if a.isConsolePath(orig) || a.underGatewayPrefix(orig) {
+		a.serveFile(w, r, strings.TrimPrefix(p, "/"))
+		return
+	}
+	if orig == "/index.html" {
+		a.serveSite(w, r)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (a *Admin) gatewayPrefix() string {
+	p := strings.TrimRight(strings.TrimSpace(a.Cfg.GatewayPrefix), "/")
+	if p == "" || p == "/" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
+}
+
+func (a *Admin) consolePath() string {
+	return config.NormalizeAdminPath(a.Cfg.AdminPath)
+}
+
+func (a *Admin) underGatewayPrefix(orig string) bool {
+	prefix := a.gatewayPrefix()
+	if prefix == "" {
+		return false
+	}
+	return orig == prefix || strings.HasPrefix(orig, prefix+"/")
+}
+
+func (a *Admin) stripGatewayPrefix(orig string) string {
+	prefix := a.gatewayPrefix()
+	if prefix == "" {
+		return orig
+	}
+	if orig == prefix {
+		return "/"
+	}
+	if strings.HasPrefix(orig, prefix+"/") {
+		return strings.TrimPrefix(orig, prefix)
+	}
+	return orig
+}
+
+func (a *Admin) isConsolePath(orig string) bool {
+	p := a.stripGatewayPrefix(orig)
+	ap := a.consolePath()
+	return p == ap || strings.HasPrefix(p, ap+"/")
 }
 
 func (a *Admin) adminPath(p string) string {
-	prefix := a.Cfg.GatewayPrefix
-	if prefix != "" && prefix != "/" {
-		if p == prefix {
-			return "/"
-		}
-		if strings.HasPrefix(p, prefix+"/") {
-			p = strings.TrimPrefix(p, prefix)
+	p = a.stripGatewayPrefix(p)
+	ap := a.consolePath()
+	if p == ap || strings.HasPrefix(p, ap+"/") {
+		p = strings.TrimPrefix(p, ap)
+		if p == "" {
+			p = "/"
 		}
 	}
 	if p == "" {
@@ -187,6 +156,20 @@ func (a *Admin) adminPath(p string) string {
 		p = "/" + p
 	}
 	return p
+}
+
+// consoleBase returns the <base href> for the admin console at a request path.
+func (a *Admin) consoleBase(orig string) string {
+	if a.isConsolePath(orig) {
+		if a.underGatewayPrefix(orig) {
+			return a.gatewayPrefix() + a.consolePath() + "/"
+		}
+		return a.consolePath() + "/"
+	}
+	if a.underGatewayPrefix(orig) {
+		return a.gatewayPrefix() + "/"
+	}
+	return a.consolePath() + "/"
 }
 
 func (a *Admin) serveFile(w http.ResponseWriter, r *http.Request, name string) {
@@ -234,6 +217,7 @@ func (a *Admin) serveFile(w http.ResponseWriter, r *http.Request, name string) {
 		text := string(data)
 		text = bumpAssetVersion(text, "assets/app.js", version.Version)
 		text = bumpAssetVersion(text, "assets/app.css", version.Version)
+		text = rewriteBaseHref(text, a.consoleBase(r.URL.Path))
 		data = []byte(text)
 	}
 	if strings.HasSuffix(name, ".html") || strings.HasSuffix(name, ".md") {
@@ -247,35 +231,34 @@ func (a *Admin) serveFile(w http.ResponseWriter, r *http.Request, name string) {
 // gatewayUser reads the identity headers that fnOS injects at the unified
 // gateway. Direct socket access without these headers is rejected.
 func (a *Admin) gatewayUser(r *http.Request) (username string, uid string, admin bool, ok bool) {
-	username = r.Header.Get("X-Trim-Username")
-	uid = r.Header.Get("X-Trim-Userid")
-	admin = strings.EqualFold(r.Header.Get("X-Trim-Isadmin"), "true")
-	if username != "" || uid != "" {
-		return username, uid, admin, true
+	id, ok := a.Auth.Identity(r)
+	if !ok {
+		return "", "", false, false
 	}
-	if a.Cfg.DevMode {
-		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		ip := net.ParseIP(host)
-		if ip != nil && ip.IsLoopback() {
-			return "dev", "0", true, true
-		}
-	}
-	return "", "", false, false
+	return id.Username, id.UID, id.Admin, true
 }
 
 func (a *Admin) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	_, _, admin, ok := a.gatewayUser(r)
+	id, ok := a.Auth.Identity(r)
 	if !ok {
-		writeJSON(w, http.StatusForbidden, map[string]any{
-			"error": "请从飞牛 fnOS 桌面打开本应用。管理端仅允许通过飞牛统一网关访问。",
-			"code":  "gateway_required",
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":        "需要登录管理端。",
+			"code":         "auth_required",
+			"loginEnabled": a.Auth.LocalEnabled(),
 		})
 		return false
 	}
-	if !admin {
+	if !id.Admin {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "需要飞牛管理员账号才能进入轻量对象存储管理端。",
 			"code":  "admin_required",
+		})
+		return false
+	}
+	if !a.Auth.CheckCSRF(r, id) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "请求缺少必要的安全头。",
+			"code":  "csrf_failed",
 		})
 		return false
 	}
@@ -283,15 +266,48 @@ func (a *Admin) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (a *Admin) serveAPI(w http.ResponseWriter, r *http.Request, p string) {
-	if p == "/api/session" {
-		username, uid, admin, ok := a.gatewayUser(r)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"user":    map[string]any{"name": username, "uid": uid},
-			"isAdmin": admin,
-			"gateway": ok,
-			"version": version.Version,
-			"devMode": a.Cfg.DevMode,
-		})
+	if p == "/api/session" && r.Method == http.MethodGet {
+		a.handleSession(w, r)
+		return
+	}
+	if p == "/api/auth/login" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w)
+			return
+		}
+		a.handleLogin(w, r)
+		return
+	}
+	if p == "/api/auth/logout" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w)
+			return
+		}
+		a.handleLogout(w, r)
+		return
+	}
+	if p == "/api/auth/oidc/login" {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		a.handleOIDCLogin(w, r)
+		return
+	}
+	if p == "/api/auth/oidc/callback" {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		a.handleOIDCCallback(w, r)
+		return
+	}
+	if p == "/api/auth/password" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w)
+			return
+		}
+		a.handleChangePassword(w, r)
 		return
 	}
 	if !a.requireAdmin(w, r) {
@@ -301,6 +317,32 @@ func (a *Admin) serveAPI(w http.ResponseWriter, r *http.Request, p string) {
 	switch {
 	case p == "/api/overview" && r.Method == http.MethodGet:
 		a.handleOverview(w, r)
+	case p == "/api/iam/policies":
+		a.handleIAMPolicies(w, r)
+	case p == "/api/iam/users":
+		a.handleIAMUsers(w, r)
+	case p == "/api/iam/roles":
+		a.handleIAMRoles(w, r)
+	case p == "/api/iam/groups":
+		a.handleIAMGroups(w, r)
+	case p == "/api/sts/assume" && r.Method == http.MethodPost:
+		a.handleAssumeRole(w, r)
+	case p == "/api/kms/keys":
+		a.handleKMSKeys(w, r)
+	case p == "/api/tenants" && r.Method == http.MethodGet:
+		a.handleTenants(w, r)
+	case p == "/api/erasure" && r.Method == http.MethodGet:
+		a.handleErasureStatus(w, r)
+	case p == "/api/erasure/heal" && r.Method == http.MethodPost:
+		a.handleErasureHeal(w, r)
+	case p == "/api/replication/jobs" && r.Method == http.MethodGet:
+		a.handleListReplicationJobs(w, r)
+	case p == "/api/replication/retry" && r.Method == http.MethodPost:
+		a.handleRetryReplicationJobs(w, r)
+	case p == "/api/audit" && r.Method == http.MethodGet:
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		bucket := r.URL.Query().Get("bucket")
+		writeJSON(w, http.StatusOK, map[string]any{"items": a.Audit.Query(limit, bucket)})
 	case p == "/api/activity" && r.Method == http.MethodGet:
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		writeJSON(w, http.StatusOK, map[string]any{"items": a.Activity.List(limit)})
@@ -344,6 +386,10 @@ func (a *Admin) serveAPI(w http.ResponseWriter, r *http.Request, p string) {
 		a.handleRestart(w, r)
 	case p == "/api/shared-folders" && r.Method == http.MethodGet:
 		a.handleSharedFolders(w, r)
+	case p == "/api/fs/list" && r.Method == http.MethodGet:
+		a.handleFSList(w, r)
+	case p == "/api/fs/mkdir" && r.Method == http.MethodPost:
+		a.handleFSMkdir(w, r)
 	case p == "/api/certificates" && r.Method == http.MethodGet:
 		a.handleCertificates(w, r)
 	case p == "/api/settings":
@@ -359,6 +405,29 @@ func (a *Admin) serveAPI(w http.ResponseWriter, r *http.Request, p string) {
 		a.handlePresign(w, r)
 	default:
 		parts := splitAPI(p)
+		if len(parts) == 2 && parts[0] == "iam" {
+			http.NotFound(w, r)
+			return
+		}
+		if len(parts) == 3 && parts[0] == "iam" {
+			switch parts[1] {
+			case "policies":
+				a.handleIAMPoliciesItem(w, r, parts[2])
+			case "users":
+				a.handleIAMUsersItem(w, r, parts[2])
+			case "roles":
+				a.handleIAMRolesItem(w, r, parts[2])
+			case "groups":
+				a.handleIAMGroupsItem(w, r, parts[2])
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if len(parts) == 3 && parts[0] == "kms" && parts[1] == "keys" {
+			a.handleKMSKeysItem(w, r, parts[2])
+			return
+		}
 		// /api/keys/{access}
 		if len(parts) == 2 && parts[0] == "keys" {
 			switch r.Method {
@@ -377,6 +446,21 @@ func (a *Admin) serveAPI(w http.ResponseWriter, r *http.Request, p string) {
 			switch {
 			case len(parts) == 3 && parts[2] == "objects" && r.Method == http.MethodGet:
 				a.handleListObjects(w, r, name)
+			case len(parts) == 3 && parts[2] == "versions" && r.Method == http.MethodGet:
+				a.handleListVersions(w, r, name)
+			case len(parts) == 3 && parts[2] == "retention" && r.Method == http.MethodPost:
+				a.handlePutRetention(w, r, name)
+			case len(parts) == 3 && parts[2] == "legal-hold" && r.Method == http.MethodPost:
+				a.handlePutLegalHold(w, r, name)
+			case len(parts) == 3 && parts[2] == "replication":
+				switch r.Method {
+				case http.MethodGet:
+					a.handleGetReplication(w, r, name)
+				case http.MethodPut, http.MethodPost:
+					a.handlePutReplication(w, r, name)
+				default:
+					methodNotAllowed(w)
+				}
 			case len(parts) == 3 && parts[2] == "object":
 				switch r.Method {
 				case http.MethodGet:
@@ -422,986 +506,20 @@ func splitAPI(p string) []string {
 	return strings.Split(p, "/")
 }
 
-func (a *Admin) handleOverview(w http.ResponseWriter, r *http.Request) {
-	stats, err := a.Store.Stats()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	settings, _ := a.Store.Settings()
-	buckets, _ := a.Store.ListBuckets()
-	keys, _ := a.Store.ListKeys()
-	enabled := 0
-	for _, k := range keys {
-		if k.Enabled {
-			enabled++
-		}
-	}
-	username, uid, _, _ := a.gatewayUser(r)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version":        version.Version,
-		"startedAt":      a.Started,
-		"uptimeSeconds":  int64(time.Since(a.Started).Seconds()),
-		"region":         a.Cfg.Region,
-		"port":           a.Cfg.Port,
-		"dataDir":        a.Cfg.DataDir,
-		"gatewayPrefix":  a.Cfg.GatewayPrefix,
-		"rootsFallback":  a.RootsFallback,
-		"endpoint":       a.endpoint(r),
-		"publicEndpoint": settings.PublicEndpoint,
-		"lanAddresses":   lanIPv4s(),
-		"stats": map[string]any{
-			"buckets":      stats.Buckets,
-			"objects":      stats.Objects,
-			"size":         stats.Size,
-			"uploads":      stats.Uploads,
-			"storageFree":  stats.StorageFree,
-			"storageTotal": stats.StorageTotal,
-		},
-		"keys":             map[string]any{"total": len(keys), "enabled": enabled},
-		"bucketsPreview":   previewBuckets(buckets),
-		"requestsLastHour": a.Activity.CountLast(time.Hour),
-		"user":             map[string]any{"name": username, "uid": uid},
-	})
-}
-
-func previewBuckets(bs []store.Bucket) []map[string]any {
-	out := make([]map[string]any, 0, len(bs))
-	for i, b := range bs {
-		if i >= 5 {
-			break
-		}
-		out = append(out, map[string]any{"name": b.Name, "created": b.Created, "policy": b.Policy})
-	}
-	return out
-}
-
-func (a *Admin) handleListBuckets(w http.ResponseWriter, r *http.Request) {
-	buckets, err := a.Store.ListBuckets()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	items := make([]map[string]any, 0, len(buckets))
-	for _, b := range buckets {
-		count, size := a.Store.BucketUsage(b.Name)
-		items = append(items, map[string]any{
-			"name": b.Name, "created": b.Created, "policy": b.Policy,
-			"size": size, "objects": count, "rootPath": b.RootPath,
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
-}
-
-func (a *Admin) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name     string `json:"name"`
-		RootPath string `json:"rootPath"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	a.refreshAllowedRoots(r.Context())
-	b, err := a.Store.CreateBucketAt(strings.TrimSpace(body.Name), body.RootPath)
-	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrInvalidBucketName):
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "桶名称需为 3-63 位小写字母、数字、点或连字符，且以字母或数字开头结尾。"})
-		case errors.Is(err, store.ErrRootPathUnauthorized):
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "该目录未授权给应用。请在飞牛「应用设置 → 可访问文件」中添加该文件夹，等待授权生效后再试。"})
-		case errors.Is(err, store.ErrRootPathInUse):
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "该目录已绑定到其他存储桶，请选择另一个目录。"})
-		case errors.Is(err, store.ErrInvalidRootPath):
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "目录不可用：" + err.Error() + "。请确认目录存在，并在“应用中心 → 应用设置 → 可访问文件”中授权给本应用。"})
-		case strings.Contains(err.Error(), "exists"):
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "同名存储桶已存在。"})
-		default:
-			writeErr(w, err)
-		}
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"bucket": b})
-}
-
-// refreshAllowedRoots reloads the folders granted in fnOS. It is called before
-// creating or re-pointing a bucket so a newly authorised folder works without
-// restarting the app. Only /vol* paths are kept, even if the host returns more.
-func (a *Admin) refreshAllowedRoots(ctx context.Context) {
-	roots := store.AccessibleRootsFromEnv()
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if paths, err := trimapi.SharedFolders(ctx, trimapi.AppName()); err == nil {
-		roots = append(roots, paths...)
-		_ = store.SaveAllowedRootsCache(a.Store.DataDir(), store.FilterVolumeRoots(roots))
-	} else {
-		// A failed lookup must never shrink the sandbox: an empty result here
-		// would break every bucket bound to an already authorised folder.
-		roots = append(roots, a.Store.AllowedRoots()...)
-		roots = append(roots, store.LoadAllowedRootsCache(a.Store.DataDir())...)
-	}
-	a.Store.SetAllowedRoots(store.FilterVolumeRoots(roots))
-}
-
-// handleSharedFolders reports which folders the host has authorised for the app.
-// It is diagnostic only: a missing token or socket must not break the console,
-// so failures are returned as data with available=false.
-func (a *Admin) handleSharedFolders(w http.ResponseWriter, r *http.Request) {
-	paths, err := trimapi.SharedFolders(r.Context(), trimapi.AppName())
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"available": false,
-			"paths":     []string{},
-			"error":     err.Error(),
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"available": true,
-		"paths":     paths,
-	})
-}
-
-// handleBackup streams a downloadable backup. scope=meta is the consistent
-// bbolt snapshot alone (a few hundred KB, enough to recover buckets and keys);
-// scope=full adds every stored object and pending upload.
-//
-// Buckets bound to a user folder are not included: their files live outside the
-// data volume and already belong to the user, so they are backed up as folders.
-func (a *Admin) handleBackup(w http.ResponseWriter, r *http.Request) {
-	scope := r.URL.Query().Get("scope")
-	if scope == "" {
-		scope = "full"
-	}
-	stamp := time.Now().Format("20060102-150405")
-
-	switch scope {
-	case "meta":
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "fnos-oss-meta-" + stamp + ".db"}))
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		_ = a.Store.WriteSnapshot(w)
-		return
-	case "full":
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "scope 只能是 meta 或 full。"})
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "fnos-oss-backup-" + stamp + ".tar.gz"}))
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-
-	gz := gzip.NewWriter(w)
-	defer gz.Close()
-	tw := tar.NewWriter(gz)
-
-	// The snapshot has no known length up front, so buffer it once. meta.db is
-	// small; object blobs are streamed straight from disk.
-	snap, err := os.CreateTemp("", "fnos-oss-meta-*.db")
-	if err != nil {
-		return
-	}
-	defer os.Remove(snap.Name())
-	if err := a.Store.WriteSnapshot(snap); err != nil {
-		snap.Close()
-		return
-	}
-	info, err := snap.Stat()
-	if err != nil {
-		snap.Close()
-		return
-	}
-	if _, err := snap.Seek(0, io.SeekStart); err != nil {
-		snap.Close()
-		return
-	}
-	err = addTarFile(tw, "meta.db", info.Size(), info.ModTime(), snap)
-	snap.Close()
-	if err != nil {
-		return
-	}
-
-	root := a.Store.DataDir()
-	for _, dir := range []string{"objects", "uploads"} {
-		_ = filepath.WalkDir(filepath.Join(root, dir), func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return nil
-			}
-			rel, rerr := filepath.Rel(root, p)
-			if rerr != nil {
-				return nil
-			}
-			name := filepath.ToSlash(rel)
-			if d.IsDir() {
-				_ = tw.WriteHeader(&tar.Header{Name: name + "/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: time.Now()})
-				return nil
-			}
-			// Objects are installed by rename, so a file that disappears here
-			// was deleted mid-backup; skipping it keeps the archive readable.
-			f, oerr := os.Open(p)
-			if oerr != nil {
-				return nil
-			}
-			st, serr := f.Stat()
-			if serr != nil {
-				f.Close()
-				return nil
-			}
-			_ = addTarFile(tw, name, st.Size(), st.ModTime(), f)
-			f.Close()
-			return nil
-		})
-	}
-
-	if err := tw.Close(); err != nil {
-		return
-	}
-	_ = gz.Close()
-}
-
-func addTarFile(tw *tar.Writer, name string, size int64, mod time.Time, body io.Reader) error {
-	h := &tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: size, ModTime: mod}
-	if err := tw.WriteHeader(h); err != nil {
-		return err
-	}
-	_, err := io.Copy(tw, body)
-	return err
-}
-
-// handlePatchBucket re-points a bucket at another folder. Files never move:
-// after restoring a data volume on a new NAS the folder usually has a different
-// path, and this is how the bucket is reconnected to it.
-func (a *Admin) handlePatchBucket(w http.ResponseWriter, r *http.Request, name string) {
-	var body struct {
-		RootPath *string `json:"rootPath"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	if body.RootPath == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 rootPath；传入空字符串表示改回应用数据卷。"})
-		return
-	}
-	a.refreshAllowedRoots(r.Context())
-	b, err := a.Store.SetBucketRoot(name, *body.RootPath)
-	switch {
-	case err == nil:
-	case errors.Is(err, store.ErrBucketNotFound):
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "存储桶不存在。"})
-		return
-	case errors.Is(err, store.ErrRootPathUnauthorized):
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "该目录未授权给应用。请在飞牛「应用设置 → 可访问文件」中添加该文件夹，等待授权生效后再试。"})
-		return
-	case errors.Is(err, store.ErrRootPathInUse):
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "该目录已绑定到其他存储桶，请选择另一个目录。"})
-		return
-	case errors.Is(err, store.ErrInvalidRootPath):
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "目录不可用：" + err.Error() + "。请确认目录存在，并在“应用中心 → 应用设置 → 可访问文件”中授权给本应用。"})
-		return
-	default:
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"bucket": b})
-}
-
-func (a *Admin) handleDeleteBucket(w http.ResponseWriter, r *http.Request, name string) {
-	err := a.Store.DeleteBucket(name)
-	switch err {
-	case nil:
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	case store.ErrBucketNotFound:
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "存储桶不存在。"})
-	case store.ErrBucketNotEmpty:
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "存储桶非空，请先删除其中的对象。"})
-	default:
-		writeErr(w, err)
-	}
-}
-
-func (a *Admin) handlePatchPolicy(w http.ResponseWriter, r *http.Request, name string) {
-	var body struct {
-		Policy string `json:"policy"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	if body.Policy != "private" && body.Policy != "public-read" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "策略只能是 private 或 public-read。"})
-		return
-	}
-	if err := a.Store.SetBucketPolicy(name, body.Policy); err != nil {
-		if err == store.ErrBucketNotFound {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "存储桶不存在。"})
-			return
-		}
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policy": body.Policy})
-}
-
-func (a *Admin) handleListObjects(w http.ResponseWriter, r *http.Request, bucket string) {
-	q := r.URL.Query()
-	prefix := q.Get("prefix")
-	delimiter := q.Get("delimiter")
-	after := q.Get("after")
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > 1000 {
-		limit = 500
-	}
-	res, err := a.Store.ListObjects(bucket, prefix, delimiter, after, limit)
-	if err != nil {
-		if err == store.ErrBucketNotFound {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "存储桶不存在。"})
-			return
-		}
-		writeErr(w, err)
-		return
-	}
-	next := ""
-	if res.IsTruncated && len(res.Objects) > 0 {
-		next = res.Objects[len(res.Objects)-1].Key
-	}
-	items := make([]map[string]any, 0, len(res.Objects))
-	for _, o := range res.Objects {
-		items = append(items, map[string]any{
-			"key": o.Key, "size": o.Size, "etag": o.ETag,
-			"modified": o.ModTime, "contentType": o.ContentType,
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"items": items, "prefixes": res.CommonPrefixes,
-		"prefix": prefix, "truncated": res.IsTruncated, "next": next,
-	})
-}
-
-func (a *Admin) handleGetObject(w http.ResponseWriter, r *http.Request, bucket string) {
-	key := r.URL.Query().Get("key")
-	f, o, err := a.Store.OpenObject(bucket, key)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "对象不存在。"})
-		return
-	}
-	defer f.Close()
-	if r.URL.Query().Get("meta") == "1" {
-		writeJSON(w, http.StatusOK, map[string]any{"object": o})
-		return
-	}
-	ct := normalizeContentType(o.ContentType)
-	w.Header().Set("Content-Type", o.ContentType)
-	w.Header().Set("ETag", `"`+o.ETag+`"`)
-	// The admin console shares an origin with this API, so only types that the
-	// browser renders without executing markup are shown inline. Anything else
-	// (HTML, XML, unknown binaries) is forced to download even when the URL is
-	// opened directly.
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// Keep previews from going stale after an object is overwritten, while the
-	// ETag still turns repeated Range requests into cheap 304s.
-	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
-
-	disposition := "attachment"
-	if r.URL.Query().Get("download") != "1" && previewableType(ct) {
-		disposition = "inline"
-	}
-	// FormatMediaType escapes non-ASCII names as filename*=utf-8''…, which
-	// keeps Chinese object names from turning into mojibake.
-	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": path.Base(o.Key)}))
-	if ct == "image/svg+xml" {
-		// An SVG opened as a document can run script; sandboxing the document
-		// removes that path while leaving <img> rendering unaffected.
-		w.Header().Set("Content-Security-Policy", "sandbox")
-	}
-	http.ServeContent(w, r, o.Key, o.ModTime, f)
-}
-
-// previewableTypes lists the content types the admin console can safely show
-// inline: images, video and PDF. Keep this in sync with previewKind() in app.js.
-var previewableTypes = map[string]bool{
-	"image/png":       true,
-	"image/jpeg":      true,
-	"image/gif":       true,
-	"image/webp":      true,
-	"image/avif":      true,
-	"image/bmp":       true,
-	"image/svg+xml":   true,
-	"video/mp4":       true,
-	"video/webm":      true,
-	"video/ogg":       true,
-	"application/pdf": true,
-}
-
-func normalizeContentType(v string) string {
-	return strings.ToLower(strings.TrimSpace(strings.SplitN(v, ";", 2)[0]))
-}
-
-func previewableType(ct string) bool {
-	return previewableTypes[normalizeContentType(ct)]
-}
-
-// handleArchiveBucket streams a bucket (or one prefix inside it) as a zip.
-// The console only loads 500 rows at a time, so this is the only way to hand a
-// user a complete copy without asking them to install an S3 client.
-func (a *Admin) handleArchiveBucket(w http.ResponseWriter, r *http.Request, bucket string) {
-	if _, err := a.Store.GetBucket(bucket); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "存储桶不存在。"})
-		return
-	}
-	prefix := r.URL.Query().Get("prefix")
-	fileName := bucket + ".zip"
-	if trimmed := strings.Trim(prefix, "/"); trimmed != "" {
-		fileName = path.Base(trimmed) + ".zip"
-	}
-	// A zip is streamed, so its length is unknown up front and the browser
-	// cannot show a progress bar. Keep it out of caches either way.
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": fileName}))
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-
-	zw := zip.NewWriter(w)
-	defer zw.Close()
-
-	after := ""
-	for {
-		res, err := a.Store.ListObjects(bucket, prefix, "", after, 500)
-		if err != nil {
-			// Headers are already sent, so the only honest signal left is to
-			// stop writing: the archive ends truncated instead of looking big.
-			return
-		}
-		for _, o := range res.Objects {
-			if err := writeZipEntry(zw, a.Store, bucket, o); err != nil {
-				// An object can vanish between the listing and the read. Skip
-				// it rather than failing the whole download.
-				continue
-			}
-		}
-		if !res.IsTruncated || len(res.Objects) == 0 {
-			return
-		}
-		after = res.Objects[len(res.Objects)-1].Key
-	}
-}
-
-func writeZipEntry(zw *zip.Writer, st *store.Store, bucket string, o store.Object) error {
-	f, meta, err := st.OpenObject(bucket, o.Key)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	h := &zip.FileHeader{Name: o.Key, Method: zip.Deflate, Modified: meta.ModTime}
-	h.SetMode(0o644)
-	dst, err := zw.CreateHeader(h)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(dst, f)
-	return err
-}
-
-func (a *Admin) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket string) {
-	key := r.URL.Query().Get("key")
-	if _, err := a.Store.DeleteObject(bucket, key); err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (a *Admin) handleUpload(w http.ResponseWriter, r *http.Request, bucket string) {
-	if _, err := a.Store.GetBucket(bucket); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "存储桶不存在。"})
-		return
-	}
-	// The S3 endpoint enforces the configured per-object limit, so the console
-	// must too: otherwise a second path can fill the disk past that setting.
-	maxSize := int64(0)
-	if settings, err := a.Store.Settings(); err == nil {
-		maxSize = settings.MaxUploadSize
-	}
-	bodyLimit := int64(64 << 30)
-	if maxSize > 0 {
-		bodyLimit = maxSize + (1 << 20)
-	}
-	// Allow generous admin uploads but never buffer the whole object in memory.
-	r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
-	reader, err := r.MultipartReader()
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请使用 multipart/form-data 上传。"})
-		return
-	}
-	prefix := r.URL.Query().Get("prefix")
-	key := ""
-	var filePart io.Reader
-	contentType := "application/octet-stream"
-	for {
-		part, err := reader.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取上传内容失败。"})
-			return
-		}
-		name := part.FormName()
-		if name == "key" {
-			raw, _ := io.ReadAll(io.LimitReader(part, 4096))
-			key = string(raw)
-			continue
-		}
-		if name == "file" {
-			filePart = part
-			if part.FileName() != "" {
-				key = part.FileName()
-			}
-			if ct := part.Header.Get("Content-Type"); ct != "" {
-				contentType = ct
-			}
-			break
-		}
-	}
-	if filePart == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 file 字段。"})
-		return
-	}
-	key = strings.TrimPrefix(path.Clean("/"+key), "/")
-	if key == "" || key == "." || strings.HasSuffix(key, "/") {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "对象名称无效。"})
-		return
-	}
-	key = prefix + key
-	if !store.ValidObjectKey(key) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "对象名称无效。"})
-		return
-	}
-	// Browsers on Windows often label HEIC/HEIF as application/octet-stream.
-	// Infer a useful type from the extension so clients and previews can see it.
-	if contentType == "" || contentType == "application/octet-stream" {
-		if ct := contentTypeByExtension(key); ct != "" {
-			contentType = ct
-		}
-	}
-	tmp, err := a.Store.TempFile()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		tmp.Close()
-		_ = removeFile(tmpName)
-	}()
-	h := md5.New()
-	var src io.Reader = filePart
-	if maxSize > 0 {
-		// Read one extra byte so an oversized file is rejected instead of being
-		// silently truncated at the limit.
-		src = io.LimitReader(filePart, maxSize+1)
-	}
-	n, err := io.Copy(io.MultiWriter(tmp, h), src)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "上传中断：" + err.Error()})
-		return
-	}
-	if maxSize > 0 && n > maxSize {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
-			"error": "单个对象最多 " + formatUploadLimit(maxSize) + "，可在「通用设置 → 跨域与上传限制」中调整。",
-		})
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		writeErr(w, err)
-		return
-	}
-	meta := store.Object{
-		Key: key, Size: n, ETag: fmt.Sprintf("%x", h.Sum(nil)),
-		ModTime: time.Now().UTC(), ContentType: contentType, StorageClass: "STANDARD",
-	}
-	if err := a.Store.SaveObjectFile(bucket, meta, tmpName); err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": meta})
-}
-
-// formatUploadLimit renders the configured limit the same way the settings
-// page does (whole megabytes) while still handling API-set values.
-func formatUploadLimit(n int64) string {
-	const mib = int64(1 << 20)
-	switch {
-	case n >= mib && n%mib == 0:
-		return fmt.Sprintf("%d MB", n/mib)
-	case n >= mib:
-		return fmt.Sprintf("%.1f MB", float64(n)/float64(mib))
-	case n >= 1024:
-		return fmt.Sprintf("%.1f KB", float64(n)/1024)
-	default:
-		return fmt.Sprintf("%d 字节", n)
-	}
-}
-
-// contentTypeByExtension fills in the gaps where browsers send
-// application/octet-stream for formats the OS does not register.
-func contentTypeByExtension(name string) string {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".heic":
-		return "image/heic"
-	case ".heif":
-		return "image/heif"
-	}
-	return mime.TypeByExtension(filepath.Ext(name))
-}
-
-func (a *Admin) handleListKeys(w http.ResponseWriter, r *http.Request) {
-	keys, err := a.Store.ListKeys()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": keys})
-}
-
-func (a *Admin) handleCreateKey(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Label    string   `json:"label"`
-		Buckets  []string `json:"buckets"`
-		ReadOnly bool     `json:"readOnly"`
-	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
-	buckets, err := a.validateKeyBuckets(body.Buckets)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-	k, err := a.Store.CreateKeyScoped(strings.TrimSpace(body.Label), buckets, body.ReadOnly)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"key": k})
-}
-
-// validateKeyBuckets drops duplicates and rejects names that no longer exist, so
-// a key can never be scoped to a bucket that is not there.
-func (a *Admin) validateKeyBuckets(in []string) ([]string, error) {
-	out := make([]string, 0, 1)
-	seen := make(map[string]bool, len(in))
-	for _, b := range in {
-		b = strings.TrimSpace(b)
-		if b == "" || seen[b] {
-			continue
-		}
-		if _, err := a.Store.GetBucket(b); err != nil {
-			return nil, fmt.Errorf("存储桶不存在：%s", b)
-		}
-		seen[b] = true
-		out = append(out, b)
-	}
-	if len(out) > 1 {
-		return nil, fmt.Errorf("一个访问密钥只能绑定一个存储桶；需要访问全部桶时请不要选择。")
-	}
-	return out, nil
-}
-
-func (a *Admin) handlePatchKey(w http.ResponseWriter, r *http.Request, access string) {
-	var body struct {
-		Enabled  *bool     `json:"enabled"`
-		Buckets  *[]string `json:"buckets"`
-		ReadOnly *bool     `json:"readOnly"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	if body.Enabled != nil {
-		if err := a.Store.SetKeyEnabled(access, *body.Enabled); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "访问密钥不存在。"})
-			return
-		}
-	}
-	if body.Buckets != nil || body.ReadOnly != nil {
-		k, err := a.Store.GetKey(access)
-		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "访问密钥不存在。"})
-			return
-		}
-		buckets := k.Buckets
-		readOnly := k.ReadOnly
-		if body.Buckets != nil {
-			buckets, err = a.validateKeyBuckets(*body.Buckets)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-				return
-			}
-		}
-		if body.ReadOnly != nil {
-			readOnly = *body.ReadOnly
-		}
-		if err := a.Store.SetKeyScope(access, buckets, readOnly); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "访问密钥不存在。"})
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (a *Admin) handleDeleteKey(w http.ResponseWriter, r *http.Request, access string) {
-	if err := a.Store.DeleteKey(access); err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (a *Admin) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	settings, err := a.Store.Settings()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	// While the built-in proxy is on, the public address is derived from the
-	// chosen certificate and port. Return the derived value even if an older
-	// settings record still has a manual address.
-	if settings.ProxyEnabled {
-		settings.PublicEndpoint = proxyPublicEndpoint(settings.ProxyCertDomain, settings.ProxyPort)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"settings": settings,
-		"network": map[string]any{
-			"port": a.Cfg.Port, "region": a.Cfg.Region,
-			"gatewayPrefix": a.Cfg.GatewayPrefix, "endpoint": a.endpoint(r),
-			"lanAddresses": lanIPv4s(), "dataDir": a.Cfg.DataDir,
-		},
-	})
-}
-
-func (a *Admin) handleCertificates(w http.ResponseWriter, r *http.Request) {
-	store := fnos.DefaultStore()
-	certs, err := store.List()
-	resp := map[string]any{
-		"source": store.ConfPath,
-		"certs":  certs,
-	}
-	if err != nil {
-		resp["certs"] = []fnos.Info{}
-		resp["error"] = err.Error()
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (a *Admin) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		CORSOrigins     *[]string `json:"corsOrigins"`
-		MaxUploadSize   *int64    `json:"maxUploadSize"`
-		PublicEndpoint  *string   `json:"publicEndpoint"`
-		ProxyEnabled    *bool     `json:"proxyEnabled"`
-		ProxyPort       *int      `json:"proxyPort"`
-		ProxyCertDomain *string   `json:"proxyCertDomain"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	settings, err := a.Store.Settings()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	if body.CORSOrigins != nil {
-		var cleaned []string
-		for _, o := range *body.CORSOrigins {
-			o = strings.TrimSpace(o)
-			if o != "" {
-				cleaned = append(cleaned, o)
-			}
-		}
-		if len(cleaned) == 0 {
-			cleaned = []string{}
-		}
-		settings.CORSOrigins = cleaned
-	}
-	if body.MaxUploadSize != nil {
-		settings.MaxUploadSize = *body.MaxUploadSize
-	}
-	if body.PublicEndpoint != nil {
-		settings.PublicEndpoint = strings.TrimRight(strings.TrimSpace(*body.PublicEndpoint), "/")
-	}
-	if body.ProxyEnabled != nil {
-		settings.ProxyEnabled = *body.ProxyEnabled
-	}
-	if body.ProxyPort != nil {
-		settings.ProxyPort = *body.ProxyPort
-	}
-	if body.ProxyCertDomain != nil {
-		settings.ProxyCertDomain = strings.TrimSpace(*body.ProxyCertDomain)
-	}
-	if settings.ProxyPort == 0 {
-		settings.ProxyPort = 9443
-	}
-	// Settings saved from other cards must not fail because a previously
-	// configured certificate later expired or was removed. Only validate the
-	// proxy when the proxy form actually submitted fields.
-	if body.ProxyEnabled != nil || body.ProxyPort != nil || body.ProxyCertDomain != nil {
-		if err := validateProxySettings(settings, a.Cfg.Port, fnos.DefaultStore()); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-	}
-	// The built-in proxy owns the public address: share links and presigned
-	// URLs must use the certificate host and HTTPS port, not whatever the user
-	// typed earlier on the settings page.
-	if settings.ProxyEnabled {
-		settings.PublicEndpoint = proxyPublicEndpoint(settings.ProxyCertDomain, settings.ProxyPort)
-	}
-	if err := a.Store.SaveSettings(settings); err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
-}
-
-// proxyPublicEndpoint builds the address the built-in HTTPS listener exposes.
-// Wildcard certificates are registered as *.example.com; links have to point at
-// a concrete host, so the bare domain is the least surprising default.
-func proxyPublicEndpoint(domain string, port int) string {
-	host := strings.TrimPrefix(strings.TrimSpace(domain), "*.")
-	if host == "" {
-		return ""
-	}
-	if port == 0 {
-		port = 9443
-	}
-	if port == 443 {
-		return "https://" + host
-	}
-	return fmt.Sprintf("https://%s:%d", host, port)
-}
-
-// validateProxySettings rejects configurations that would make the built-in
-// listener fail only after the next restart, when the admin console is already
-// gone.
-func validateProxySettings(settings store.Settings, s3Port int, certs *fnos.Store) error {
-	port := settings.ProxyPort
-	if port < 1 || port > 65535 {
-		return errors.New("HTTPS 端口无效，请填写 1-65535 之间的端口")
-	}
-	if port == s3Port {
-		return errors.New("内置反向代理端口不能与 S3 端口相同")
-	}
-	if !settings.ProxyEnabled {
-		return nil
-	}
-	domain := strings.TrimSpace(settings.ProxyCertDomain)
-	if domain == "" {
-		return errors.New("启用内置反向代理时请选择飞牛证书")
-	}
-	if _, err := certs.Certificate(domain); err != nil {
-		return errors.New("无法使用所选证书：" + err.Error())
-	}
-	return nil
-}
-
-func (a *Admin) handlePresign(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Bucket   string `json:"bucket"`
-		Key      string `json:"key"`
-		Method   string `json:"method"`
-		Expires  int    `json:"expires"`
-		Endpoint string `json:"endpoint"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	a.presign(w, r, body.Bucket, body.Key, body.Method, body.Expires, body.Endpoint)
-}
-
-func (a *Admin) handleObjectPresign(w http.ResponseWriter, r *http.Request, bucket string) {
-	var body struct {
-		Key      string `json:"key"`
-		Method   string `json:"method"`
-		Expires  int    `json:"expires"`
-		Endpoint string `json:"endpoint"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	a.presign(w, r, bucket, body.Key, body.Method, body.Expires, body.Endpoint)
-}
-
-func (a *Admin) presign(w http.ResponseWriter, r *http.Request, bucket, key, method string, expires int, endpoint string) {
-	if _, err := a.Store.GetBucket(bucket); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "存储桶不存在。"})
-		return
-	}
-	if !store.ValidObjectKey(key) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "对象名称无效。"})
-		return
-	}
-	if method == "" {
-		method = http.MethodGet
-	}
-	if method != http.MethodGet && method != http.MethodPut {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "只支持 GET 或 PUT 分享链接。"})
-		return
-	}
-	if expires <= 0 || expires > 604800 {
-		expires = 3600
-	}
-	keys, _ := a.Store.ListKeys()
-	var chosen *store.APIKey
-	for i := range keys {
-		k := &keys[i]
-		if !k.Enabled || !k.AllowsBucket(bucket) {
-			continue
-		}
-		if k.ReadOnly && method != http.MethodGet {
-			continue
-		}
-		chosen = k
-		break
-	}
-	if chosen == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "没有同时满足该存储桶与请求方法的启用密钥，请调整密钥范围。"})
-		return
-	}
-	base := endpoint
-	if base == "" {
-		settings, _ := a.Store.Settings()
-		base = settings.PublicEndpoint
-	}
-	if base == "" {
-		base = a.endpoint(r)
-	}
-	link, err := s3.Presign(method, base, bucket, key, a.Cfg.Region, chosen.AccessKey, chosen.SecretKey, time.Duration(expires)*time.Second)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "生成分享链接失败：" + err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"url": link, "method": method, "expires": expires})
-}
-
-// endpoint returns the address clients should use for the S3 API. A configured
-// public endpoint wins; otherwise the console shows the NAS LAN address on the
-// S3 port, because the browser host is the gateway domain which does not serve
-// the S3 listener. The S3 API is plain HTTP unless a reverse proxy fronts it.
-func (a *Admin) endpoint(r *http.Request) string {
-	settings, _ := a.Store.Settings()
-	if settings.PublicEndpoint != "" {
-		return settings.PublicEndpoint
-	}
-	if ip := lanIPv4(); ip != "" {
-		return fmt.Sprintf("http://%s:%d", ip, a.Cfg.Port)
-	}
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	return fmt.Sprintf("http://%s:%d", host, a.Cfg.Port)
+// rewriteBaseHref sets <base href> so the console loads its assets and API
+// relative to the path under which it is actually served (the fnOS gateway
+// prefix or the public admin path such as /console).
+func rewriteBaseHref(html, base string) string {
+	start := strings.Index(html, "<base href=\"")
+	if start < 0 {
+		return html
+	}
+	valStart := start + len("<base href=\"")
+	end := strings.Index(html[valStart:], "\"")
+	if end < 0 {
+		return html
+	}
+	return html[:valStart] + base + html[valStart+end:]
 }
 
 func bumpAssetVersion(html, asset, v string) string {
@@ -1442,6 +560,26 @@ func writeErr(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "存储桶目录未授权或已失效，请在飞牛「应用设置 → 可访问文件」中重新授权。"})
 	case errors.Is(err, store.ErrInvalidKey):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "对象键或前缀不合法：不能包含 `.` 或 `..` 路径段。"})
+	case errors.Is(err, store.ErrObjectLocked):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "对象受保留策略或法务保留保护，当前操作被拒绝。"})
+	case errors.Is(err, store.ErrInvalidRetention):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "对象保留配置无效。"})
+	case errors.Is(err, store.ErrInvalidObjectLock), errors.Is(err, store.ErrInvalidVersioning), errors.Is(err, store.ErrVersioningUnsupported):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	case errors.Is(err, store.ErrObjectNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "对象不存在。"})
+	case errors.Is(err, store.ErrInvalidReplication), errors.Is(err, store.ErrInvalidLifecycleRule):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	case errors.Is(err, store.ErrInvalidCustomerKey), errors.Is(err, store.ErrSSEUnsupported):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该对象使用 SSE-C 客户端密钥（或不受支持的加密方式），请通过 S3 接口携带对应密钥访问。"})
+	case errors.Is(err, store.ErrIAMExists), errors.Is(err, store.ErrKMSKeyExists):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+	case errors.Is(err, store.ErrIAMNotFound), errors.Is(err, store.ErrKMSKeyNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+	case errors.Is(err, store.ErrIAMInvalid), errors.Is(err, store.ErrKMSKeyDisabled):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	case errors.Is(err, store.ErrIAMDenied):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 	default:
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 	}

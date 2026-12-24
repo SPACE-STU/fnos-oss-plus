@@ -1,0 +1,9 @@
+apiVersion: v2
+name: fnos-oss
+description: Lightweight single-node S3-compatible object storage (fnOS OSS fork)
+type: application
+version: 1.0.44
+appVersion: "1.0.44"
+home: https://github.com/Contribuv/fnos-oss
+sources:
+  - https://github.com/Contribuv/fnos-oss

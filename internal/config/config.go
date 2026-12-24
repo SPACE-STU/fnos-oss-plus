@@ -29,6 +29,37 @@ type Config struct {
 	LogLevel       string `json:"log_level"`
 	MaxUploadSize  int64  `json:"max_upload_size"`
 	DevMode        bool   `json:"dev_mode"`
+
+	// AdminListen enables the management console on a TCP address (Docker and
+	// standalone deployments). Empty keeps the fnOS gateway-only setup.
+	AdminListen string `json:"admin_listen"`
+	// AuthMode controls how the console authenticates callers:
+	// auto (gateway headers from trusted sources + local password login),
+	// gateway (fnOS gateway headers only), local (password login only),
+	// proxy (gateway headers from trusted proxies, no local login).
+	AuthMode string `json:"auth_mode"`
+	// AdminPath is the URL prefix of the management console when served over
+	// HTTP(S). The public marketing site stays at the server root.
+	AdminPath      string   `json:"admin_path"`
+	AdminUser      string   `json:"admin_user"`
+	AdminPassword  string   `json:"admin_password,omitempty"`
+	TrustedProxies []string `json:"trusted_proxies,omitempty"`
+	// WebDAVListen enables an optional WebDAV gateway (S3 API keys as HTTP
+	// Basic credentials). Empty disables it.
+	WebDAVListen string `json:"webdav_listen"`
+	// SwiftListen enables an optional OpenStack Swift gateway on TCP.
+	SwiftListen string `json:"swift_listen"`
+	// FTPListen enables an optional FTP gateway on TCP.
+	FTPListen string `json:"ftp_listen"`
+	// SFTPListen enables an optional SFTP (SSH) gateway on TCP.
+	SFTPListen string `json:"sftp_listen"`
+	// ShardListen enables the Reed-Solomon erasure shard endpoint used by peer
+	// nodes of a multi-node deployment (empty disables it).
+	ShardListen string `json:"shard_listen"`
+	// FTPPasvAddr is the IPv4 address advertised in FTP PASV replies.
+	FTPPasvAddr string `json:"ftp_pasv_addr"`
+	// FTPPasvPorts is an optional "min-max" passive port range for FTP.
+	FTPPasvPorts string `json:"ftp_pasv_ports"`
 }
 
 func Default() Config {
@@ -40,6 +71,9 @@ func Default() Config {
 		DataDir:       "./data",
 		Region:        "us-east-1",
 		LogLevel:      "info",
+		AuthMode:      "auto",
+		AdminPath:     DefaultAdminPath,
+		AdminUser:     "admin",
 	}
 }
 
@@ -62,9 +96,41 @@ func Load(path string) (Config, error) {
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		cfg.Port = 9100
 	}
+	switch strings.ToLower(cfg.AuthMode) {
+	case "gateway", "local", "proxy", "auto":
+		cfg.AuthMode = strings.ToLower(cfg.AuthMode)
+	default:
+		cfg.AuthMode = "auto"
+	}
+	if cfg.AdminUser == "" {
+		cfg.AdminUser = "admin"
+	}
+	for i, v := range cfg.TrustedProxies {
+		cfg.TrustedProxies[i] = strings.TrimSpace(v)
+	}
 	cfg.GatewayPrefix = "/" + strings.Trim(cfg.GatewayPrefix, "/")
+	cfg.AdminPath = NormalizeAdminPath(cfg.AdminPath)
 	return cfg, nil
 }
+
+// DefaultAdminPath keeps the management console off the public landing page.
+const DefaultAdminPath = "/console"
+
+// NormalizeAdminPath returns a clean absolute console path such as /console.
+func NormalizeAdminPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return DefaultAdminPath
+	}
+	p = "/" + strings.Trim(p, "/")
+	if p == "/" {
+		return DefaultAdminPath
+	}
+	return p
+}
+
+// ConsolePath is the normalized management console path for this config.
+func (c Config) ConsolePath() string { return NormalizeAdminPath(c.AdminPath) }
 
 func applyEnv(cfg *Config) {
 	if v := os.Getenv("OSS_PORT"); v != "" {
@@ -84,6 +150,27 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("OSS_GATEWAY_PREFIX"); v != "" {
 		cfg.GatewayPrefix = v
 	}
+	if v := os.Getenv("OSS_SWIFT_LISTEN"); v != "" {
+		cfg.SwiftListen = v
+	}
+	if v := os.Getenv("OSS_FTP_LISTEN"); v != "" {
+		cfg.FTPListen = v
+	}
+	if v := os.Getenv("OSS_SFTP_LISTEN"); v != "" {
+		cfg.SFTPListen = v
+	}
+	if v := os.Getenv("OSS_FTP_PASV_ADDR"); v != "" {
+		cfg.FTPPasvAddr = v
+	}
+	if v := os.Getenv("OSS_FTP_PASV_PORTS"); v != "" {
+		cfg.FTPPasvPorts = v
+	}
+	if v := os.Getenv("OSS_WEBDAV_LISTEN"); v != "" {
+		cfg.WebDAVListen = v
+	}
+	if v := os.Getenv("OSS_SHARD_LISTEN"); v != "" {
+		cfg.ShardListen = v
+	}
 	if v := os.Getenv("OSS_REGION"); v != "" {
 		cfg.Region = v
 	}
@@ -92,6 +179,24 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("OSS_DEV"); v == "1" || strings.EqualFold(v, "true") {
 		cfg.DevMode = true
+	}
+	if v := os.Getenv("OSS_ADMIN_LISTEN"); v != "" {
+		cfg.AdminListen = v
+	}
+	if v := os.Getenv("OSS_AUTH_MODE"); v != "" {
+		cfg.AuthMode = v
+	}
+	if v := os.Getenv("OSS_ADMIN_PATH"); v != "" {
+		cfg.AdminPath = v
+	}
+	if v := os.Getenv("OSS_ADMIN_USER"); v != "" {
+		cfg.AdminUser = v
+	}
+	if v := os.Getenv("OSS_ADMIN_PASSWORD"); v != "" {
+		cfg.AdminPassword = v
+	}
+	if v := os.Getenv("OSS_TRUSTED_PROXIES"); v != "" {
+		cfg.TrustedProxies = strings.Split(v, ",")
 	}
 }
 

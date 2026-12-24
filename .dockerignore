@@ -1,0 +1,10 @@
+.git
+.github
+data
+build
+*.fpk
+*.log
+*.md
+!README.md
+!docs
+tools/*.py

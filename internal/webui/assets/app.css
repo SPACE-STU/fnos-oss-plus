@@ -996,3 +996,18 @@ body.nav-lock { overflow: hidden; }
   .boot-mark { animation: none !important; opacity: 1; }
   .btn:hover, .btn:active, .stat:hover { transform: none; }
 }
+
+/* Local login form (Docker / standalone console) */
+.login-form { display: flex; flex-direction: column; gap: 12px; margin: 18px 0 10px; text-align: left; }
+.login-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; }
+.login-form .input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line, rgba(127,127,127,.3)); background: var(--input-bg, transparent); color: inherit; font-size: 14px; }
+.login-form .input:focus { outline: 2px solid var(--accent, #3b82f6); outline-offset: 1px; }
+.login-form .btn { align-self: stretch; }
+.login-error { min-height: 18px; color: var(--danger, #e5484d); font-size: 13px; margin-bottom: 8px; }
+.user-chip .btn-sm { margin-left: 8px; }
+
+
+.folder-pick-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow: auto; margin-top: 4px; }
+.folder-pick-item { justify-content: flex-start; text-align: left; width: 100%; }
+.folder-pick-row { display: flex; gap: 8px; align-items: stretch; }
+.folder-pick-main { flex: 1; }

@@ -27,6 +27,26 @@
 - 管理端使用飞牛统一网关 + 管理员校验，不额外占用 TCP 端口
 - 安装向导与“应用中心 → 应用设置”均可修改 S3 端口，保存后自动重启
 
+## 部署形态与二次开发增强（本仓库）
+
+本仓库在 v1.0.44 基础上完成了模块化重构与二次开发，详见 [`docs/deploy.md`](docs/deploy.md)。
+
+- **架构拆分**：`internal/store`（bucket/blob/multipart/keys/settings/stats/auth）、`internal/admin`（handlers_* 分文件）、`internal/s3`（bucket/list/object/multipart）拆分为独立文件，新增 `internal/auth` 与 `internal/observability`。
+- **Docker 部署**：根目录提供 `Dockerfile` 与 `docker-compose.yml`；S3 端口 `9100`，管理端端口 `9101`，数据卷 `/data`，容器以 uid 1000 非 root 运行。首次启动随机生成管理员密码并写入 `/data/initial-admin-password`（0600，修改密码后自动删除）。
+- **官网首页与后台路径**：公开根路径 `/` 提供白色系产品官网，包含首屏产品示意、核心能力、三层架构、使用场景、协议说明与部署指引（不展示管理后台地址与租户功能），管理后台默认位于 `/console/`（`OSS_ADMIN_PATH` 可配置）；飞牛统一网关下 `/app/fnos-oss/` 仍直接打开管理后台。
+- **官网 fpk 下载**：官网首屏与下载区提供 x86_64 / ARM64 两个 fpk 下载按钮，对应 `GET /download/fnos-oss_1.0.44_{x86,arm}.fpk`；文件从数据目录 `<dataDir>/downloads/` 读取，仅提供单层 `.fpk` 附件下载（无目录列表、拒绝路径穿越）。
+- **本地管理员登录**：新增 PBKDF2-HMAC-SHA256 密码凭据、HMAC 签名会话 Cookie（HttpOnly/SameSite=Lax，12h）、CSRF 头校验、登录失败限速；`OSS_AUTH_MODE=auto|local|gateway|proxy`。仅 Unix Socket、`OSS_TRUSTED_PROXIES` 或开发回环来源的 `X-Trim-*` 网关头被采信。
+- **飞牛免端口免密**：fnOS 下管理端仍只监听 `$TRIM_APPDEST/app.sock`（属组 www-data），由飞牛统一网关转发并复用系统管理员登录态；`index.html` 的 `<base href>` 按访问前缀自动重写，同一二进制可同时适配 `/` 与 `/app/fnos-oss/`。
+- **文件夹桶与目录浏览器**：新建文件夹桶时点「选择目录」进入应用内目录浏览器，可浏览已授权目录（如 `/vol1/photos`）、在其中新建文件夹并直接选择该文件夹绑定；也可勾选自动在所选目录下创建与桶同名的子目录。新增 `GET /api/fs/list`、`POST /api/fs/mkdir`，仅限已授权根内且跳过符号链接。
+- **桶配额**：`PATCH /api/buckets/{name}` 支持 `quotaBytes`，超限写入返回 S3 `QuotaExceeded`（单次 PUT 与 CompleteMultipart 均校验，覆盖写按增量计算）。
+- **生命周期规则**：`lifecycleDays` 整桶过期 + S3/管理端规则引擎（前缀、标签、非当前版本过期），后台每 10 分钟清理。
+- **加密、审计、复制、网关与身份**：SSE-S3、本地 SSE-KMS、外部 KMS/HSM 信封加密（DEK 由外部 KMS wrap/unwrap）、SSE-C（客户自带密钥，密钥不落盘，支持 PUT/GET/COPY 与分片上传）、生命周期规则引擎、审计/Webhook、同节点与跨实例多目标 S3 复制及持久重试队列、WebDAV/FTP/SFTP/Swift 网关、Helm Chart、S3 Select、IAM 策略/角色/STS 临时凭证/用户组/条件键（管理端界面已隐藏，管理 API 保留）、OIDC（PKCE S256）单点登录、多租户字段、2+1 XOR 与多节点 Reed-Solomon 纠删（默认 4+2）及 bitrot 深度自愈巡检（`OSS_SHARD_LISTEN` 分片节点）；详见 `docs/deploy.md` 第三/五节。
+- **版本控制与对象锁（WORM）**：桶级版本控制（Enabled/Suspended）、对象版本与删除标记、`ListObjectVersions`、按版本下载/复制/删除、对象锁默认保留与按版本保留（GOVERNANCE/COMPLIANCE）、法务保留（Legal Hold）；管理端新增「版本与保护」弹窗与「对象版本」列表。
+- **公网反向代理**：管理端、S3、WebDAV、Swift 可分别通过 1Panel/OpenResty 子域全量反代（例如 `example.com`、`s3.example.com` 等），详见部署文档「公网反向代理示例」。
+- **可观测性**：`/healthz`、`/readyz`、`/metrics`（Prometheus 文本，S3/管理端请求计数、状态码、耗时、上传字节）。
+- **对比 RustFS 功能差距**：见 [`docs/deploy.md`](docs/deploy.md) 第五节（已补齐本地/外部 KMS 信封、IAM/STS/用户组/条件键、OIDC/多租户、S3 Select、跨实例多目标复制及持久重试队列、2+1 XOR 与多节点 Reed-Solomon 纠删+bitrot 自愈、SSE-C 分片上传、Swift/FTP/SFTP、Helm、fpk 签名脚本；仍缺真正分布式元数据/自动扩缩容、大对象复制分片级断点续传、MQ 事件通知、官方开发者证书签名上架、FTPS/SFTP 持久主机密钥）。
+- **fpk 签名发布**：`build.sh` 支持 `SIGN_KEY/SIGN_CERT` 自动签名；也可用 `SIGN_KEY=... SIGN_CERT=... ./tools/sign_fpk.sh dist/fnos-oss_1.0.44_*.fpk` 对已有包重签；`tools/make_dev_cert.go` 仅用于本地验证签名流程，正式上架需飞牛开发者证书。
+
 ## 客户端案例
 
 - [Typecho-fnos-oss](https://github.com/Contribuv/Typecho-fnos-oss)：Typecho 附件上传插件，支持直链 / 预签名 / 代理、分段上传与失败回退本地。安装与配置见管理端「开发文档 → 客户端案例」。

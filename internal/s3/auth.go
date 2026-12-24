@@ -22,6 +22,9 @@ type authInfo struct {
 	AmzDate     string
 	Buckets     []string
 	ReadOnly    bool
+	Policy      string
+	Tenant      string
+	SessionName string
 }
 
 // allowsBucket reports whether the authenticated key may touch bucket. An empty
@@ -251,12 +254,21 @@ func (s *Server) authenticate(r *http.Request) (*authInfo, error) {
 	if err != nil || !access.Enabled {
 		return nil, errInvalidAccessKey
 	}
+	if access.SessionToken != "" {
+		provided := r.Header.Get("X-Amz-Security-Token")
+		if provided == "" {
+			provided = r.URL.Query().Get("X-Amz-Security-Token")
+		}
+		if provided == "" || !hmac.Equal([]byte(provided), []byte(access.SessionToken)) {
+			return nil, errInvalidAccessKey.withMessage("The security token included in the request is invalid.")
+		}
+	}
 	scopeParts := strings.Split(scope, "/")
 	if len(scopeParts) != 4 || scopeParts[3] != "aws4_request" {
 		return nil, errMalformedAuth
 	}
 	date, region, service := scopeParts[0], scopeParts[1], scopeParts[2]
-	if service != "s3" {
+	if service != "s3" && service != "sts" {
 		return nil, errMalformedAuth
 	}
 	// The credential scope date must match the request date; a long-lived
@@ -298,6 +310,9 @@ func (s *Server) authenticate(r *http.Request) (*authInfo, error) {
 		AmzDate:     amzDate,
 		Buckets:     access.Buckets,
 		ReadOnly:    access.ReadOnly,
+		Policy:      access.Policy,
+		Tenant:      access.Tenant,
+		SessionName: access.Owner,
 	}
 	switch payloadHash {
 	case "STREAMING-AWS4-HMAC-SHA256-PAYLOAD":

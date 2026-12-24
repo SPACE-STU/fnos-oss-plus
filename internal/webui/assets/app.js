@@ -41,6 +41,12 @@
 
   async function api(path, opts = {}) {
     const init = { ...opts, headers: { ...(opts.headers || {}) } };
+    init.credentials = init.credentials || "same-origin";
+    const method = String(init.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      // Required by the admin API for cookie-authenticated (local) sessions.
+      init.headers["X-OSS-CSRF"] = "1";
+    }
     if (init.body && !(init.body instanceof FormData)) {
       init.headers["Content-Type"] = "application/json";
       if (typeof init.body !== "string") init.body = JSON.stringify(init.body);
@@ -335,6 +341,7 @@
       ["proxy", "反向代理", "link"],
       ["network", "网络安全", "shield"],
       ["settings", "通用设置", "settings"],
+      ["audit", "审计日志", "shield"],
       ["guide", "使用说明", "info"],
       ["docs", "开发文档", "book"],
       ["cases", "对接案例", "plug"],
@@ -378,7 +385,8 @@
             <a class="icon-btn" href="#/docs" title="开发文档" aria-label="开发文档">${icon("book")}</a>
             <div class="user-chip">
               <div class="avatar">${esc(initial)}</div>
-              <div class="user-meta"><b>${esc(name)}</b><span>${s.devMode ? "开发模式" : "飞牛管理员"}</span></div>
+              <div class="user-meta"><b>${esc(name)}</b><span>${s.via === "local" ? "本地管理员" : s.devMode ? "开发模式" : "飞牛管理员"}</span></div>
+              ${s.via === "local" ? '<button class="btn btn-sm" data-act="logout" title="退出登录">退出</button>' : ""}
             </div>
           </div>
         </header>
@@ -453,6 +461,25 @@
   }
 
   // ------------------------------------------------------------- gate
+  function renderLogin(session) {
+    const needsSetup = !!(session && session.needsSetup);
+    app.innerHTML = `<div class="gate"><div class="gate-card">
+      <div class="gate-icon">${icon("lock")}</div>
+      <h1>登录轻量对象存储</h1>
+      <p>${needsSetup
+        ? "首次使用：请输入初始化时生成的密码（位于数据目录的 initial-admin-password 文件，或由部署时的 OSS_ADMIN_PASSWORD 指定），登录后请在设置中修改密码。"
+        : "请输入管理员用户名和密码。"}</p>
+      <form class="login-form" data-act="login-form" autocomplete="on">
+        <label>用户名<input class="input" name="username" type="text" placeholder="请输入用户名" autocomplete="username" required></label>
+        <label>密码<input class="input" name="password" type="password" autocomplete="current-password" required autofocus></label>
+        <button class="btn btn-primary" type="submit" data-act="login">登录</button>
+      </form>
+      <div id="login-error" class="login-error" role="alert"></div>
+    </div></div>`;
+    app.hidden = false;
+    boot.hidden = true;
+  }
+
   function renderGate(title, message, code) {
     app.innerHTML = `<div class="gate"><div class="gate-card">
       <div class="gate-icon">${icon("lock")}</div>
@@ -678,6 +705,14 @@
     const bucketList = await api("/api/buckets");
     state.buckets = bucketList.items || [];
     const meta = state.buckets.find((b) => b.name === name) || { name, policy: "private", objects: 0, size: 0 };
+    let versionsData = null;
+    if (meta.versioning) {
+      try {
+        versionsData = await api(`/api/buckets/${enc(name)}/versions?prefix=${enc(prefix)}&max=200`);
+      } catch (err) {
+        versionsData = { items: [], error: err.message };
+      }
+    }
     const qs = state.prefixFilter.toLowerCase();
     const objects = (data.items || []).filter((o) => !qs || o.key.toLowerCase().includes(qs));
     state.objects = objects;
@@ -699,6 +734,7 @@
           <button class="btn" data-act="toggle-policy" data-bucket="${esc(enc(name))}" data-policy="${esc(meta.policy)}">${icon("shield")}${meta.policy === "public-read" ? "设为私有" : "设为公共读"}</button>
           <button class="btn" data-act="download-bucket" data-bucket="${esc(enc(name))}" data-prefix="${esc(enc(prefix))}">${icon("archive")}打包下载</button>
           <button class="btn" data-act="bucket-root" data-bucket="${esc(enc(name))}" data-root="${esc(meta.rootPath || "")}" title="更换绑定的飞牛文件夹">${icon("folder")}存储位置</button>
+          ${meta.rootPath ? "" : `<button class="btn" data-act="bucket-protection" data-bucket="${esc(enc(name))}" title="配额、生命周期、版本控制与对象锁">${icon("shield")}版本与保护</button>`}
           <button class="btn" data-act="refresh">${icon("refresh")}刷新</button>
           <button class="btn btn-primary" data-act="upload" data-bucket="${esc(enc(name))}">${icon("upload")}上传对象</button>
         </div>
@@ -743,6 +779,7 @@
         </div>
         ${data.truncated ? `<div class="card-foot tiny dim">列表已截断，仅显示前 ${data.items.length} 项。请使用前缀筛选继续浏览。</div>` : ""}
       </div>
+      ${versionsData ? renderVersionsCard(name, meta, versionsData) : ""}
       <div class="banner info" style="margin-top:16px">
         <div class="b-icon">${icon("link")}</div>
         <div class="b-body"><b>客户端路径</b><p>访问此存储桶：<code class="mono">s3://${esc(name)}/${esc(prefix)}</code> · Endpoint 见“连接配置”页面。</p></div>
@@ -760,6 +797,50 @@
       filter.focus();
       filter.setSelectionRange(filter.value.length, filter.value.length);
     }
+  }
+
+  function renderVersionsCard(name, meta, data) {
+    const items = data.items || [];
+    const lockInfo = meta.objectLockEnabled
+      ? `对象锁已开启${meta.objectLockMode ? " · 默认保留 " + meta.objectLockMode + " " + (meta.objectLockDays || 0) + " 天" : ""}`
+      : "对象锁未开启";
+    const rows = items.map((v) => {
+      const shortId = v.versionId === "null" ? "null" : String(v.versionId || "").slice(0, 16);
+      const stateBadge = v.deleteMarker
+        ? '<span class="badge warn">删除标记</span>'
+        : v.isLatest ? '<span class="badge primary">当前版本</span>' : '<span class="badge">历史版本</span>';
+      const retention = v.retentionMode
+        ? `${v.retentionMode}${v.retainUntil ? " 至 " + fmtDate(v.retainUntil) : ""}`
+        : "—";
+      const hold = v.legalHold ? '<span class="badge warn">法务保留</span>' : '<span class="dim">关闭</span>';
+      const actions = [];
+      if (!v.deleteMarker) {
+        actions.push(`<button class="icon-btn" data-act="download-version" data-bucket="${esc(enc(name))}" data-key="${esc(enc(v.key))}" data-version="${esc(v.versionId)}" title="下载此版本">${icon("download")}</button>`);
+        actions.push(`<button class="icon-btn" data-act="version-retention" data-bucket="${esc(enc(name))}" data-key="${esc(enc(v.key))}" data-version="${esc(v.versionId)}" data-mode="${esc(v.retentionMode || "")}" data-until="${esc(v.retainUntil || "")}" title="设置保留策略">${icon("lock")}</button>`);
+        actions.push(`<button class="icon-btn" data-act="toggle-legal-hold" data-bucket="${esc(enc(name))}" data-key="${esc(enc(v.key))}" data-version="${esc(v.versionId)}" data-on="${v.legalHold ? "1" : ""}" title="${v.legalHold ? "解除法务保留" : "开启法务保留"}">${icon("shield")}</button>`);
+        actions.push(`<button class="icon-btn" data-act="delete-version" data-bucket="${esc(enc(name))}" data-key="${esc(enc(v.key))}" data-version="${esc(v.versionId)}" title="永久删除此版本">${icon("trash")}</button>`);
+      } else {
+        actions.push(`<button class="icon-btn" data-act="delete-version" data-bucket="${esc(enc(name))}" data-key="${esc(enc(v.key))}" data-version="${esc(v.versionId)}" title="删除此删除标记">${icon("trash")}</button>`);
+      }
+      return `<tr>
+        <td><div class="name-cell"><span class="ico">${icon(v.deleteMarker ? "trash" : "file")}</span><div class="txt"><b title="${esc(v.key)}">${esc(v.key)}</b><span>${esc(v.contentType || "")}</span></div></div></td>
+        <td><code class="mono" title="${esc(v.versionId)}">${esc(shortId)}</code></td>
+        <td>${stateBadge}</td>
+        <td class="nowrap">${v.deleteMarker ? "—" : fmtBytes(v.size)}</td>
+        <td class="dim nowrap hide-sm">${fmtDate(v.modified)}</td>
+        <td><span class="tiny">${esc(retention)}</span> ${hold}</td>
+        <td><div class="actions">${actions.join("")}</div></td>
+      </tr>`;
+    }).join("");
+    return `<div class="card" style="margin-top:16px">
+      <div class="card-head"><h2>对象版本</h2><span class="badge primary">${esc(meta.versioning || "")}</span><span class="hint tiny">${esc(lockInfo)}</span></div>
+      ${data.error ? `<div class="card-body"><div class="banner warn">${esc(data.error)}</div></div>` : ""}
+      ${items.length ? `<div class="table-wrap"><table class="table">
+        <thead><tr><th>对象</th><th>版本 ID</th><th>状态</th><th>大小</th><th class="hide-sm">修改时间</th><th>保留 / 法务保留</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>` : `<div class="card-body"><div class="empty" style="padding:18px 8px"><b>没有版本记录</b><p>当前前缀下还没有对象版本或删除标记。</p></div></div>`}
+      <div class="card-foot tiny dim">删除存储桶中的对象会生成删除标记，旧版本仍保留并计入占用空间，直到被永久删除；历史版本可单独下载或设置保留策略。</div>
+    </div>`;
   }
 
   // ------------------------------------------------------------- keys
@@ -1334,6 +1415,63 @@ TLS             局域网 http，公网请使用 https 反代`,
           </div>
         </div>
         <div class="card">
+          <div class="card-head"><h2>事件通知（Webhook）</h2><span class="badge">${state.settings.eventWebhookSecretConfigured ? "已配置签名密钥" : "未配置签名密钥"}</span></div>
+          <div class="card-body">
+            <div class="grid2-even">
+              <div class="field">
+                <label for="event-webhooks">回调地址（每行一个，http:// 或 https://）</label>
+                <textarea class="textarea" id="event-webhooks" placeholder="https://example.com/oss-events">${esc((state.settings.eventWebhookUrls || []).join("\n"))}</textarea>
+                <div class="help">S3 写操作（上传、复制、删除等）成功后异步 POST JSON 事件；请求头带 X-OSS-Event 与 X-OSS-Signature（HMAC-SHA256）。</div>
+              </div>
+              <div class="field">
+                <label for="event-webhook-secret">签名密钥</label>
+                <input class="input" id="event-webhook-secret" type="password" autocomplete="new-password" placeholder="${state.settings.eventWebhookSecretConfigured ? "已配置，留空保持不变" : "可选"}">
+                <div class="help">留空表示不修改现有密钥；密钥不会在页面回显。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>单点登录（OIDC）</h2><span class="badge">" + (state.settings.oidcEnabled ? "已启用" : "未启用") + "</span></div>
+          <div class="card-body">
+            <div class="grid2-even">
+              <div class="field"><label for="oidc-issuer">Issuer</label><input class="input" id="oidc-issuer" placeholder="https://id.example.com" value="" + esc(state.settings.oidcIssuer || "") + ""></div>
+              <div class="field"><label for="oidc-client-id">Client ID</label><input class="input" id="oidc-client-id" value="" + esc(state.settings.oidcClientId || "") + ""></div>
+              <div class="field"><label for="oidc-client-secret">Client Secret</label><input class="input" id="oidc-client-secret" type="password" autocomplete="new-password" placeholder="" + (state.settings.oidcClientSecretConfigured ? "已配置，留空保持不变" : "可选") + ""></div>
+              <div class="field"><label for="oidc-redirect">回调地址（留空自动推导）</label><input class="input" id="oidc-redirect" placeholder="https://nas.example.com/console/api/auth/oidc/callback" value="" + esc(state.settings.oidcRedirectUrl || "") + ""></div>
+              <div class="field"><label for="oidc-button-label">登录按钮文字</label><input class="input" id="oidc-button-label" placeholder="使用 OIDC 登录" value="" + esc(state.settings.oidcButtonLabel || "") + ""></div>
+              <div class="field"><label for="oidc-admin-groups">管理员组（每行一个）</label><textarea class="textarea" id="oidc-admin-groups">" + esc((state.settings.oidcAdminGroups || []).join("\n")) + "</textarea><div class="help">两项都留空时所有 OIDC 用户视为管理员。</div></div>
+              <div class="field"><label for="oidc-admin-emails">管理员邮箱（每行一个）</label><textarea class="textarea" id="oidc-admin-emails">" + esc((state.settings.oidcAdminEmails || []).join("\n")) + "</textarea></div>
+              <div class="field"><label><input type="checkbox" id="oidc-enabled"" + (state.settings.oidcEnabled ? " checked" : "") + "> 启用 OIDC 登录</label></div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>纠删码与自愈</h2><span class="badge">" + (state.settings.erasureParity ? (state.settings.erasureMode === "rs" ? "多节点 Reed-Solomon 已开启" : "2+1 XOR 已开启") : "未开启") + "</span></div>
+          <div class="card-body">
+            <div class="field"><label><input type="checkbox" id="erasure-parity"" + (state.settings.erasureParity ? " checked" : "") + "> 对新增内部桶对象启用纠删校验（后台每 10 分钟自愈缺失/损坏分片）</label></div>
+            <div class="grid2-even">
+              <div class="field"><label for="erasure-mode">纠删模式</label><select class="input" id="erasure-mode"><option value="xor"" + (state.settings.erasureMode === "rs" ? "" : " selected") + ">2+1 XOR（单节点）</option><option value="rs"" + (state.settings.erasureMode === "rs" ? " selected" : "") + ">Reed-Solomon（多节点分片）</option></select></div>
+              <div class="field"><label for="erasure-data-shards">数据分片 K</label><input class="input" id="erasure-data-shards" type="number" min="2" max="30" value="" + esc(state.settings.erasureDataShards || 4) + ""></div>
+              <div class="field"><label for="erasure-parity-shards">校验分片 M</label><input class="input" id="erasure-parity-shards" type="number" min="1" max="16" value="" + esc(state.settings.erasureParityShards || 2) + ""></div>
+              <div class="field"><label for="erasure-nodes">分片节点地址（每行一个，留空=本机）</label><textarea class="textarea" id="erasure-nodes" placeholder="http://10.10.10.11:9102">" + esc((state.settings.erasureNodes || []).join("\n")) + "</textarea></div>
+              <div class="field"><label for="erasure-token">分片节点令牌</label><input class="input" id="erasure-token" type="password" autocomplete="new-password" placeholder="" + (state.settings.erasureTokenConfigured ? "已配置，留空保持不变" : "可选") + ""></div>
+            </div>
+            <div class="help">XOR 模式为旧版 2+1 方案；Reed-Solomon 默认 4+2，分片按序号轮询放到本机与各节点，需在节点上同时设置相同令牌并以 OSS_SHARD_LISTEN 暴露分片端口。</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>外部 KMS / HSM</h2><span class="badge">" + (state.settings.externalKmsEndpoint ? "已配置" : "未配置") + "</span></div>
+          <div class="card-body">
+            <div class="grid2-even">
+              <div class="field"><label for="external-kms-endpoint">KMS 服务地址</label><input class="input" id="external-kms-endpoint" placeholder="https://kms.example.com" value="" + esc(state.settings.externalKmsEndpoint || "") + ""><div class="help">填写后，SSE-KMS 请求使用下方 Key ID 的对象会走信封加密：每对象随机 DEK，经该服务 /encrypt 包裹，仅保存密文密钥。</div></div>
+              <div class="field"><label for="external-kms-key-id">外部 Key ID</label><input class="input" id="external-kms-key-id" placeholder="hsm-key-1" value="" + esc(state.settings.externalKmsKeyId || "") + ""></div>
+              <div class="field"><label for="external-kms-token">访问令牌</label><input class="input" id="external-kms-token" type="password" autocomplete="new-password" placeholder="" + (state.settings.externalKmsTokenConfigured ? "已配置，留空保持不变" : "可选") + ""></div>
+            </div>
+            <div class="help">外部 KMS 需要实现 POST /encrypt 与 POST /decrypt（JSON，base64 明文/密文）。</div>
+          </div>
+        </div>
+        <div class="card">
           <div class="card-head"><h2>备份与恢复</h2><span class="badge">建议定期下载</span></div>
           <div class="card-body">
             <div class="grid2-even">
@@ -1517,6 +1655,32 @@ TLS             局域网 http，公网请使用 https 反代`,
     if (!target) return;
     if (tocSpy) tocSpy.jump(id);
     scrollToAnchor(target);
+  }
+
+  async function renderAudit() {
+    page("");
+    const data = await api("/api/audit?limit=200");
+    const items = (data.items || []).slice().reverse();
+    const fmt = (v) => (v ? new Date(v).toLocaleString() : "—");
+    const rows = items.map((it) => `
+      <div class="list-row" style="display:flex;gap:12px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)">
+        <div class="mono tiny" style="width:170px;flex:none">${esc(fmt(it.time))}</div>
+        <div class="badge" style="flex:none">${esc(it.surface || "")}</div>
+        <div class="strong" style="min-width:160px">${esc(it.action || "")}</div>
+        <div class="mono tiny" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.bucket || "")}${it.key ? "/" + esc(it.key) : ""}</div>
+        <div class="tiny dim" style="flex:none">${esc(it.actor || "")}</div>
+      </div>`).join("");
+    page(`
+      <div class="page-head">
+        <div><h1>审计日志</h1><p>最近的 S3 对象操作与管理端变更（保存在数据目录 audit/ 下的 JSONL 文件）。</p></div>
+        <div class="head-actions"><button class="btn" data-act="reload">${icon("refresh")}刷新</button></div>
+      </div>
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><h2>操作记录</h2><span class="badge">${items.length} 条</span></div>
+          <div class="card-body">${items.length ? '<div class="list">' + rows + '</div>' : '<div class="muted">暂无审计记录。</div>'}</div>
+        </div>
+      </div>`);
   }
 
   async function renderGuide() {
@@ -2494,12 +2658,13 @@ sudo systemctl status frpc`)}
             </select>
           </div>
           <div class="field" id="bucket-folder-field" hidden>
-            <label for="bucket-root">目标目录</label>
+            <label for="bucket-root">存储目录</label>
             <div class="row-inline">
-              <input class="input mono" id="bucket-root" name="rootPath" placeholder="点击右侧按钮选择并授权目录" readonly>
+              <input class="input mono" id="bucket-root" name="rootPath" placeholder="例如 /vol1/photos" autocomplete="off">
               <button type="button" class="btn btn-sm" data-act="pick-folder">${icon("folder")}选择目录</button>
             </div>
-            <div class="help">通过飞牛文件选择器授权（需要管理员）。对象键 <code class="mono">a/b.jpg</code> 会保存为 <code class="mono">目录/a/b.jpg</code>，在文件管理器里可以直接访问；已授权的目录不能同时绑定多个存储桶。</div>
+            <label class="check-row" style="margin-top:10px"><input type="checkbox" id="bucket-auto-create" name="autoCreate"><span>在所选目录下自动创建与存储桶同名的子目录（不勾选则直接使用所选目录）</span></label>
+            <div class="help">点「选择目录」可浏览已授权目录：进入 <code class="mono">/vol1/photos</code> 后，在上方输入名称并点「新建文件夹」（例如 <code class="mono">photos</code>），再进入该文件夹或点它右侧的「选择」。不勾选自动创建时，存储桶直接绑定到所选文件夹；勾选时会在所选文件夹下自动创建与桶名相同的子目录，同一上级目录可反复用来创建多个存储桶。</div>
           </div>
         </div>
         <div class="modal-foot"><button type="button" class="btn" data-modal-cancel>取消</button><button class="btn btn-primary" type="submit">创建</button></div>
@@ -2525,6 +2690,88 @@ sudo systemctl status frpc`)}
               <button type="button" class="btn btn-sm" data-act="pick-folder">${icon("folder")}选择目录</button>
             </div>
             <div class="help">只改变指向，不移动文件。迁移到另一台飞牛后，把这里改成新机器上的实际目录即可继续读写原有文件；留空则改回应用数据卷内的存储。</div>
+          </div>
+        </div>
+        <div class="modal-foot"><button type="button" class="btn" data-modal-cancel>取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+      </form>`);
+  }
+
+
+  function bucketProtectionModal(name, meta) {
+    const lockOn = !!meta.objectLockEnabled;
+    const versioning = meta.versioning || "";
+    const versionOptions = versioning
+      ? `<option value="Enabled" ${versioning === "Enabled" ? "selected" : ""}>已启用（Enabled）</option>
+          <option value="Suspended" ${versioning === "Suspended" ? "selected" : ""}>已暂停（Suspended）</option>`
+      : `<option value="" selected>未启用（启用后不可回到未启用状态）</option><option value="Enabled">启用版本控制（Enabled）</option>`;
+    const mode = meta.objectLockMode || "";
+    modal(`
+      <form data-form="bucket-protection" data-bucket="${esc(enc(name))}">
+        <div class="modal-head"><div><h3>版本与保护</h3><p>${esc(name)}</p></div></div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="bp-quota">容量配额（MB，留空或 0 表示不限）</label>
+            <input class="input" id="bp-quota" name="quotaMB" type="number" min="0" step="1" value="${meta.quotaBytes ? Math.round(meta.quotaBytes / 1048576) : ""}">
+            <div class="help">对象及历史版本的总占用超过配额后，写入会被拒绝（QuotaExceeded）。</div>
+          </div>
+          <div class="field">
+            <label for="bp-lifecycle">生命周期（天，0 表示关闭）</label>
+            <input class="input" id="bp-lifecycle" name="lifecycleDays" type="number" min="0" max="36500" step="1" value="${meta.lifecycleDays || 0}">
+            <div class="help">后台每 10 分钟清理一次过期对象；启用版本控制后清理过期版本（仍受对象锁保护）。</div>
+          </div>
+          <div class="field">
+            <label for="bp-versioning">版本控制</label>
+            <select class="input" id="bp-versioning" name="versioning" ${lockOn ? "disabled" : ""}>${versionOptions}</select>
+            <div class="help">版本控制保存每次覆盖写入的历史对象，删除对象只会添加删除标记。文件夹绑定的存储桶不支持版本控制。</div>
+          </div>
+          <div class="field">
+            <label class="check-row"><input type="checkbox" name="objectLockEnabled" ${lockOn ? "checked disabled" : ""}><span>启用对象锁（WORM，开启后不可关闭，自动启用版本控制）</span></label>
+          </div>
+          <div class="field">
+            <label for="bp-lock-mode">默认对象保留策略</label>
+            <select class="input" id="bp-lock-mode" name="objectLockMode">
+              <option value="" ${mode === "" ? "selected" : ""}>无默认保留</option>
+              <option value="GOVERNANCE" ${mode === "GOVERNANCE" ? "selected" : ""}>GOVERNANCE（授权方可绕过）</option>
+              <option value="COMPLIANCE" ${mode === "COMPLIANCE" ? "selected" : ""}>COMPLIANCE（到期前不可删除或缩短）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="bp-lock-days">默认保留天数</label>
+            <input class="input" id="bp-lock-days" name="objectLockDays" type="number" min="0" max="36500" step="1" value="${meta.objectLockDays || 0}">
+            <div class="help">选择保留策略时需填写 1–36500 天；对象锁启用后，新上传的对象将自动应用该默认保留。</div>
+          </div>
+        </div>
+        <div class="modal-foot"><button type="button" class="btn" data-modal-cancel>取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+      </form>`);
+  }
+
+  function versionRetentionModal(bucket, key, versionId, currentMode, currentUntil) {
+    let untilLocal = "";
+    if (currentUntil) {
+      const d = new Date(currentUntil);
+      if (!Number.isNaN(d.getTime())) {
+        const pad = (n) => String(n).padStart(2, "0");
+        untilLocal = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+    }
+    modal(`
+      <form data-form="version-retention" data-bucket="${esc(enc(bucket))}" data-key="${esc(enc(key))}" data-version="${esc(versionId)}">
+        <div class="modal-head"><div><h3>对象保留策略</h3><p>${esc(key)} · 版本 ${esc(String(versionId).slice(0, 16))}</p></div></div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="vr-mode">保留模式</label>
+            <select class="input" id="vr-mode" name="mode">
+              <option value="" ${!currentMode ? "selected" : ""}>清除保留策略</option>
+              <option value="GOVERNANCE" ${currentMode === "GOVERNANCE" ? "selected" : ""}>GOVERNANCE（可凭绕过权限删除/缩短）</option>
+              <option value="COMPLIANCE" ${currentMode === "COMPLIANCE" ? "selected" : ""}>COMPLIANCE（到期前不可删除/缩短）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="vr-until">保留截止时间</label>
+            <input class="input" id="vr-until" name="retainUntil" type="datetime-local" value="${esc(untilLocal)}">
+          </div>
+          <div class="field">
+            <label class="check-row"><input type="checkbox" name="bypass"><span>使用治理绕过（仅可缩短或删除 GOVERNANCE 保留；COMPLIANCE 与法务保留不受影响）</span></label>
           </div>
         </div>
         <div class="modal-foot"><button type="button" class="btn" data-modal-cancel>取消</button><button class="btn btn-primary" type="submit">保存</button></div>
@@ -2626,9 +2873,114 @@ sudo systemctl status frpc`)}
     }
   }
 
-  async function pickBucketFolder() {
-    const input = document.getElementById("bucket-root");
-    if (!input) return;
+  function showAuthorizedFolderModal(startPath, input) {
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    mask.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head"><div><h3>选择存储目录</h3><p>浏览已授权目录：进入目录后可在其中新建文件夹，再选择该文件夹作为存储桶目录（例如进入 /vol1/photos 后新建 photos，再选择它）。</p></div></div>
+      <div class="modal-body">
+        <div class="row-inline">
+          <input class="input mono" id="fb-path" readonly placeholder="已授权目录">
+          <button type="button" class="btn btn-sm" id="fb-up">上一级</button>
+        </div>
+        <div class="row-inline" style="margin-top:8px">
+          <input class="input" id="fb-new-name" placeholder="在当前目录新建文件夹，例如 photos" autocomplete="off">
+          <button type="button" class="btn btn-sm" id="fb-mkdir">${icon("folder")}新建文件夹</button>
+        </div>
+        <div class="folder-pick-list" id="fb-list"></div>
+        <div class="help" id="fb-hint">点击文件夹名称进入目录；点右侧「选择」直接选用该文件夹作为存储桶目录。</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="fb-authorize">${icon("folder")}授权新目录…</button>
+        <button type="button" class="btn btn-primary" id="fb-choose" hidden>选择当前目录</button>
+        <button type="button" class="btn" id="fb-cancel">取消</button>
+      </div></div>`;
+    modalRoot.appendChild(mask);
+    const pathEl = mask.querySelector("#fb-path");
+    const upBtn = mask.querySelector("#fb-up");
+    const listEl = mask.querySelector("#fb-list");
+    const nameEl = mask.querySelector("#fb-new-name");
+    const mkdirBtn = mask.querySelector("#fb-mkdir");
+    const chooseBtn = mask.querySelector("#fb-choose");
+    let curPath = "";
+    let parentPath = "";
+    let fallbackTried = false;
+    const choose = (p) => {
+      input.value = p;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      mask.remove();
+      toast("已选择存储目录 " + p, "ok");
+    };
+    const render = async (p) => {
+      listEl.innerHTML = '<div class="help">正在读取目录…</div>';
+      chooseBtn.hidden = true;
+      upBtn.disabled = true;
+      let data;
+      try {
+        data = await api("/api/fs/list" + (p ? "?path=" + encodeURIComponent(p) : ""));
+      } catch (err) {
+        if (p && !fallbackTried && (err.status === 400 || err.status === 403 || err.status === 404)) {
+          fallbackTried = true;
+          return render("");
+        }
+        listEl.innerHTML = `<div class="help">${esc(err && err.message ? err.message : String(err))}</div>`;
+        return;
+      }
+      curPath = data.path || "";
+      parentPath = data.parent || "";
+      pathEl.value = curPath || "已授权目录";
+      upBtn.disabled = !parentPath;
+      chooseBtn.hidden = !curPath;
+      const roots = data.roots || [];
+      if (!curPath) {
+        const items = roots.map((rt) => `<button type="button" class="btn folder-pick-item" data-fb-enter="${esc(rt)}">${icon("folder")}<span class="mono">${esc(rt)}</span></button>`).join("");
+        listEl.innerHTML = items || '<div class="help">暂无已授权目录，请点击「授权新目录…」在飞牛中选择。</div>';
+        nameEl.disabled = true;
+        mkdirBtn.disabled = true;
+        listEl.querySelectorAll("[data-fb-enter]").forEach((b) => { b.onclick = () => render(b.getAttribute("data-fb-enter") || ""); });
+        return;
+      }
+      nameEl.disabled = false;
+      mkdirBtn.disabled = false;
+      const dirs = data.dirs || [];
+      if (!dirs.length) {
+        listEl.innerHTML = '<div class="help">当前目录下没有子文件夹。可在上方输入名称并点「新建文件夹」，或直接点「选择当前目录」。</div>';
+      } else {
+        listEl.innerHTML = dirs.map((d) => `
+          <div class="folder-pick-row">
+            <button type="button" class="btn folder-pick-item folder-pick-main" data-fb-enter="${esc(d.path)}">${icon("folder")}<span>${esc(d.name)}</span></button>
+            <button type="button" class="btn btn-sm" data-fb-select="${esc(d.path)}">选择</button>
+          </div>`).join("");
+        listEl.querySelectorAll("[data-fb-enter]").forEach((b) => { b.onclick = () => render(b.getAttribute("data-fb-enter") || ""); });
+        listEl.querySelectorAll("[data-fb-select]").forEach((b) => { b.onclick = () => choose(b.getAttribute("data-fb-select") || ""); });
+      }
+    };
+    upBtn.onclick = () => { if (parentPath) render(parentPath); };
+    chooseBtn.onclick = () => { if (curPath) choose(curPath); };
+    mkdirBtn.onclick = async () => {
+      const name = nameEl.value.trim();
+      if (!name) { toast("请输入新文件夹名称", "err"); nameEl.focus(); return; }
+      mkdirBtn.disabled = true;
+      try {
+        const res = await api("/api/fs/mkdir", { method: "POST", body: { parent: curPath, name } });
+        nameEl.value = "";
+        toast("文件夹已创建：" + (res.path || name), "ok");
+        await render(curPath);
+      } catch (err) {
+        toast(err && err.message ? err.message : String(err), "err");
+      } finally {
+        mkdirBtn.disabled = false;
+      }
+    };
+    const authBtn = mask.querySelector("#fb-authorize");
+    if (authBtn) authBtn.onclick = async () => { mask.remove(); await pickNewFolderNative(input); };
+    const cancelBtn = mask.querySelector("#fb-cancel");
+    if (cancelBtn) cancelBtn.onclick = () => mask.remove();
+    mask.addEventListener("click", (e) => { if (e.target === mask) mask.remove(); });
+    render(startPath || "");
+  }
+
+  async function pickNewFolderNative(input) {
     try {
       const sdk = await loadTrimSDK();
       if (sdk.ready) await sdk.ready();
@@ -2636,7 +2988,7 @@ sudo systemctl status frpc`)}
         allowManualRoot("目录选择需要在飞牛桌面中打开本应用，可直接输入已授权的绝对路径");
         return;
       }
-      const res = await sdk.pickSharedFile({ title: "选择存储目录", okText: "授权并选择" });
+      const res = await sdk.pickSharedFile({ title: "授权新目录", okText: "授权并选择" });
       if (!res) return;
       if (res.code !== 0) {
         if (isPickerCancel(res)) return;
@@ -2652,6 +3004,12 @@ sudo systemctl status frpc`)}
       const msg = err && err.message ? err.message : String(err);
       allowManualRoot("无法打开飞牛目录选择器：" + msg + "。可直接输入已授权的绝对路径。");
     }
+  }
+
+  async function pickBucketFolder() {
+    const input = document.getElementById("bucket-root");
+    if (!input) return;
+    showAuthorizedFolderModal((input.value || "").trim(), input);
   }
 
   async function uploadFiles(bucket, prefix, files) {
@@ -2794,6 +3152,7 @@ sudo systemctl status frpc`)}
       else if (r === "network") await renderNetwork();
       else if (r === "proxy") await renderProxy();
       else if (r === "settings") await renderSettings();
+      else if (r === "audit") await renderAudit();
       else if (r === "guide") await renderGuide();
       else if (r === "docs") await renderDocs();
       else if (r === "cases") renderCases();
@@ -2803,6 +3162,10 @@ sudo systemctl status frpc`)}
       updateSidePort();
       if (r === "docs" && params.get("section")) scrollToDocSection(params.get("section"));
     } catch (err) {
+      if (err.status === 401) {
+        bootApp();
+        return;
+      }
       if (err.status === 403) {
         renderGate("需要飞牛管理员权限", err.message, "admin_required");
         return;
@@ -2861,6 +3224,32 @@ sudo systemctl status frpc`)}
         }
         case "refresh": await route(); break;
         case "reload": location.reload(); break;
+        case "login": {
+          const form = el.closest("form");
+          if (form) e.preventDefault();
+          const fd = new FormData(form);
+          const errBox = document.getElementById("login-error");
+          if (errBox) errBox.textContent = "";
+          const btn = form ? form.querySelector("button[type=submit]") : null;
+          if (btn) btn.disabled = true;
+          try {
+            await api("/api/auth/login", {
+              method: "POST",
+              body: { username: fd.get("username"), password: fd.get("password") },
+            });
+            location.hash = "#/overview";
+            location.reload();
+          } catch (err) {
+            if (errBox) errBox.textContent = err.message || "登录失败";
+            if (btn) btn.disabled = false;
+          }
+          return;
+        }
+        case "logout": {
+          try { await api("/api/auth/logout", { method: "POST" }); } catch { /* ignore */ }
+          location.reload();
+          return;
+        }
         case "theme": {
           const next = nextThemePreference();
           localStorage.setItem(THEME_KEY, next);
@@ -2916,6 +3305,42 @@ sudo systemctl status frpc`)}
         case "dismiss-banner": state.bannerDismissed = true; localStorage.setItem("fnos-oss-banner-dismissed", "1"); await route(); break;
         case "new-bucket": newBucketModal(); break;
         case "bucket-root": bucketRootModal(decodeURIComponent(el.dataset.bucket), el.dataset.root || ""); break;
+        case "bucket-protection": {
+          const b = decodeURIComponent(el.dataset.bucket);
+          const meta = (state.buckets || []).find((x) => x.name === b);
+          if (meta) bucketProtectionModal(b, meta);
+          break;
+        }
+        case "version-retention": {
+          versionRetentionModal(decodeURIComponent(el.dataset.bucket), decodeURIComponent(el.dataset.key), el.dataset.version || "", el.dataset.mode || "", el.dataset.until || "");
+          break;
+        }
+        case "toggle-legal-hold": {
+          const b = decodeURIComponent(el.dataset.bucket);
+          const k = decodeURIComponent(el.dataset.key);
+          const on = !el.dataset.on;
+          await api(`/api/buckets/${enc(b)}/legal-hold`, { method: "POST", body: { key: k, versionId: el.dataset.version || "", on } });
+          toast(on ? "已开启法务保留" : "已解除法务保留", "ok");
+          await route();
+          break;
+        }
+        case "delete-version": {
+          const b = decodeURIComponent(el.dataset.bucket);
+          const k = decodeURIComponent(el.dataset.key);
+          const v = el.dataset.version || "";
+          if (!await confirmDialog({ title: "永久删除此版本？", text: `${k} · ${String(v).slice(0, 16)}。历史版本永久删除后不可恢复。` })) break;
+          await api(`/api/buckets/${enc(b)}/object?key=${enc(k)}&versionId=${enc(v)}`, { method: "DELETE" });
+          toast("版本已删除", "ok");
+          await route();
+          break;
+        }
+        case "download-version": {
+          const b = decodeURIComponent(el.dataset.bucket);
+          const k = decodeURIComponent(el.dataset.key);
+          const v = el.dataset.version || "";
+          window.location.href = apiUrl(`/api/buckets/${enc(b)}/object?key=${enc(k)}&versionId=${enc(v)}&download=1`);
+          break;
+        }
         case "download-backup": {
           const scope = el.dataset.scope || "full";
           toast(scope === "meta" ? "正在生成元数据快照…" : "正在生成完整备份…");
@@ -2996,8 +3421,8 @@ sudo systemctl status frpc`)}
           const b = decodeURIComponent(el.dataset.bucket);
           const k = decodeURIComponent(el.dataset.key);
           if (!await confirmDialog({ title: "删除对象？", text: k })) break;
-          await api(`/api/buckets/${enc(b)}/object?key=${enc(k)}`, { method: "DELETE" });
-          toast("对象已删除", "ok");
+          const del = await api(`/api/buckets/${enc(b)}/object?key=${enc(k)}`, { method: "DELETE" });
+          toast(del && del.deleteMarker ? "已添加删除标记，历史版本仍保留" : "对象已删除", "ok");
           await route();
           break;
         }
@@ -3068,9 +3493,11 @@ sudo systemctl status frpc`)}
           toast("请先选择并授权一个目录", "err");
           return;
         }
-        await api("/api/buckets", { method: "POST", body: { name, rootPath } });
+        const autoCreate = fd.get("autoCreate") === "on";
+        const data = await api("/api/buckets", { method: "POST", body: { name, rootPath, autoCreate } });
         closeModal();
-        toast(rootPath ? `存储桶 ${name} 已绑定到 ${rootPath}` : `存储桶 ${name} 已创建`, "ok");
+        const bound = data && data.bucket && data.bucket.rootPath;
+        toast(bound ? `存储桶 ${name} 已创建并绑定到 ${bound}` : `存储桶 ${name} 已创建`, "ok");
         await route();
       } else if (kind === "bucket-root") {
         const bucket = decodeURIComponent(form.dataset.bucket);
@@ -3078,6 +3505,62 @@ sudo systemctl status frpc`)}
         const data = await api(`/api/buckets/${enc(bucket)}`, { method: "PATCH", body: { rootPath } });
         closeModal();
         toast(data.bucket && data.bucket.rootPath ? `已指向 ${data.bucket.rootPath}` : "已改回应用数据卷", "ok");
+        await route();
+      } else if (kind === "bucket-protection") {
+        const bucket = decodeURIComponent(form.dataset.bucket);
+        const current = (state.buckets || []).find((x) => x.name === bucket) || {};
+        const body = {};
+        const quotaRaw = String(fd.get("quotaMB") || "").trim();
+        const quotaBytes = quotaRaw ? Math.max(0, Math.round(Number(quotaRaw) * 1048576)) : 0;
+        if (quotaBytes !== (current.quotaBytes || 0)) body.quotaBytes = quotaBytes;
+        const lifecycleDays = Math.max(0, parseInt(fd.get("lifecycleDays") || "0", 10) || 0);
+        if (lifecycleDays !== (current.lifecycleDays || 0)) body.lifecycleDays = lifecycleDays;
+        const versioning = String(fd.get("versioning") || "");
+        if (versioning && versioning !== (current.versioning || "")) body.versioning = versioning;
+        const lockCheckbox = form.querySelector('input[name="objectLockEnabled"]');
+        const lockEnabledNow = !!current.objectLockEnabled;
+        const wantLock = lockCheckbox && lockCheckbox.checked;
+        const mode = String(fd.get("objectLockMode") || "");
+        const days = Math.max(0, parseInt(fd.get("objectLockDays") || "0", 10) || 0);
+        if (!lockEnabledNow) {
+          if (wantLock) {
+            body.objectLockEnabled = true;
+            body.objectLockMode = mode;
+            body.objectLockDays = days;
+          }
+        } else if (mode !== (current.objectLockMode || "") || days !== (current.objectLockDays || 0)) {
+          body.objectLockMode = mode;
+          body.objectLockDays = days;
+        }
+        if (!Object.keys(body).length) {
+          toast("没有需要保存的改动");
+          return;
+        }
+        await api(`/api/buckets/${enc(bucket)}`, { method: "PATCH", body });
+        closeModal();
+        toast("版本与保护设置已更新", "ok");
+        await route();
+      } else if (kind === "version-retention") {
+        const bucket = decodeURIComponent(form.dataset.bucket);
+        const key = decodeURIComponent(form.dataset.key);
+        const versionId = form.dataset.version || "";
+        const mode = String(fd.get("mode") || "");
+        let retainUntil = "";
+        if (mode) {
+          const raw = String(fd.get("retainUntil") || "");
+          const d = new Date(raw);
+          if (!raw || Number.isNaN(d.getTime())) {
+            toast("请选择保留截止时间", "err");
+            return;
+          }
+          retainUntil = d.toISOString();
+        }
+        await api(`/api/buckets/${enc(bucket)}/retention`, {
+          method: "POST",
+          body: { key, versionId, mode, retainUntil, bypass: fd.get("bypass") === "on" },
+        });
+        closeModal();
+        toast(mode ? "保留策略已更新" : "保留策略已清除", "ok");
         await route();
       } else if (kind === "new-key") {
         const bucket = String(fd.get("bucket") || "");
@@ -3112,6 +3595,42 @@ sudo systemctl status frpc`)}
     if (endpoint) body.publicEndpoint = endpoint.value.trim();
     if (cors) body.corsOrigins = cors.value.split(/\n+/).map((s) => s.trim()).filter(Boolean);
     if (max) body.maxUploadSize = Math.max(0, Number(max.value) || 0) * 1024 * 1024;
+    const hooks = document.getElementById("event-webhooks");
+    if (hooks) body.eventWebhookUrls = hooks.value.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    const hookSecret = document.getElementById("event-webhook-secret");
+    if (hookSecret && hookSecret.value) body.eventWebhookSecret = hookSecret.value;
+    const oidcEnabled = document.getElementById("oidc-enabled");
+    if (oidcEnabled) {
+      body.oidcEnabled = oidcEnabled.checked;
+      body.oidcIssuer = (document.getElementById("oidc-issuer") || {}).value || "";
+      body.oidcClientId = (document.getElementById("oidc-client-id") || {}).value || "";
+      const ocs = (document.getElementById("oidc-client-secret") || {}).value || "";
+      if (ocs) body.oidcClientSecret = ocs;
+      body.oidcRedirectUrl = (document.getElementById("oidc-redirect") || {}).value || "";
+      body.oidcButtonLabel = (document.getElementById("oidc-button-label") || {}).value || "";
+      body.oidcAdminGroups = ((document.getElementById("oidc-admin-groups") || {}).value || "").split(/\n+/).map((s) => s.trim()).filter(Boolean);
+      body.oidcAdminEmails = ((document.getElementById("oidc-admin-emails") || {}).value || "").split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    }
+    const erasure = document.getElementById("erasure-parity");
+    if (erasure) {
+      const em = document.getElementById("erasure-mode");
+      body.erasureParity = erasure.checked ? 1 : 0;
+      if (em) {
+        body.erasureMode = em.value;
+        body.erasureDataShards = Number((document.getElementById("erasure-data-shards") || {}).value) || 4;
+        body.erasureParityShards = Number((document.getElementById("erasure-parity-shards") || {}).value) || 2;
+        body.erasureNodes = ((document.getElementById("erasure-nodes") || {}).value || "").split(/\n+/).map((s) => s.trim()).filter(Boolean);
+        const et = ((document.getElementById("erasure-token") || {}).value) || "";
+        if (et) body.erasureToken = et;
+      }
+    }
+    const ek = document.getElementById("external-kms-endpoint");
+    if (ek) {
+      body.externalKmsEndpoint = ek.value.trim();
+      body.externalKmsKeyId = ((document.getElementById("external-kms-key-id") || {}).value || "").trim();
+      const ekt = ((document.getElementById("external-kms-token") || {}).value) || "";
+      if (ekt) body.externalKmsToken = ekt;
+    }
     if (!Object.keys(body).length) return;
 
     await api("/api/settings", { method: "PATCH", body });
@@ -3150,11 +3669,20 @@ sudo systemctl status frpc`)}
       ]);
       state.session = session;
       state.overview = overview;
-      if (!session.gateway) {
+      const localLogin = session.loginEnabled && (session.authMode === "local" || session.authMode === "hybrid" || !session.gateway);
+      if (!session.authenticated) {
+        if (localLogin) {
+          renderLogin(session);
+          return;
+        }
         renderGate("请从飞牛桌面打开", "管理端仅允许通过飞牛统一网关访问。请回到飞牛 fnOS 桌面，点击“轻量对象存储”图标进入。", "gateway_required");
         return;
       }
       if (!session.isAdmin) {
+        if (localLogin && session.via !== "gateway") {
+          renderLogin(session);
+          return;
+        }
         renderGate("需要飞牛管理员权限", "当前账号不是管理员，无法管理对象存储。请使用管理员账号登录飞牛后重试。", "admin_required");
         return;
       }
